@@ -58,6 +58,7 @@ public class ScratchpadModel {
     private String tool = DEFAULT_TOOL;
     private String color = DEFAULT_COLOR;
     private float size = DEFAULT_SIZE;
+    private ScratchpadPanel.Panel panel = new ScratchpadPanel.Panel();
 
     public static String sanitizeTool(String value) {
         return "eraser".equals(value) ? "eraser" : DEFAULT_TOOL;
@@ -181,6 +182,14 @@ public class ScratchpadModel {
     public void setTool(String value) { tool = sanitizeTool(value); }
     public void setColor(String value) { color = sanitizeColor(value); }
     public void setSize(float value) { size = sanitizeSize(value); }
+
+    public ScratchpadPanel.Panel getPanel() {
+        return panel != null ? panel.copy() : new ScratchpadPanel.Panel();
+    }
+
+    public void setPanel(ScratchpadPanel.Panel value) {
+        panel = ScratchpadPanel.sanitize(value);
+    }
 
     public void setStrokes(List<Stroke> next) {
         List<Stroke> copied = new ArrayList<>();

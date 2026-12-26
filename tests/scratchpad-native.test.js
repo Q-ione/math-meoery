@@ -101,6 +101,7 @@ test('原生适配：open/sync/close 传递同一笔迹格式，事件状态可�
   assert.equal(openArgs.color, '#2563eb');
   assert.equal(openArgs.size, 8);
   assert.equal(openArgs.strokesJson, JSON.stringify(state.strokes));
+  assert.deepEqual(openArgs.panel, state.panel, 'open 必须把 panel 传给原生');
 
   plugin.emit({
     strokesJson: JSON.stringify([
@@ -170,6 +171,74 @@ test('旧草稿兼容：缺少 p/baseW/baseH 的网页笔迹可传给原生，�
   assert.equal(badJson.tool, 'eraser');
 });
 
+test('panel 适配：serializeState 带 panel，normalizeState 接收原生 panel 并兼容旧版非法 panel', () => {
+  const serialized = Native.serializeState({
+    strokes: [],
+    tool: 'pen',
+    color: '#2563eb',
+    size: 4,
+    panel: { x: 12, y: 34, w: 520, h: 440 }
+  });
+  assert.deepEqual(serialized.panel, { x: 12, y: 34, w: 520, h: 440 });
+
+  const noPanel = Native.serializeState({ strokes: [] });
+  assert.deepEqual(noPanel.panel, { x: null, y: null, w: 400, h: 320 });
+
+  const prev = {
+    open: true, tool: 'pen', color: '#2563eb', size: 4, strokes: [],
+    panel: { x: 12, y: 34, w: 500, h: 420 }
+  };
+  const updated = Native.normalizeState({
+    panel: { x: 100.5, y: 200.25, w: 620, h: 480 },
+    tool: 'eraser'
+  }, prev);
+  assert.deepEqual(updated.panel, { x: 100.5, y: 200.25, w: 620, h: 480 }, '原生 panel 应覆盖旧 panel');
+  assert.equal(updated.tool, 'eraser');
+
+  const kept = Native.normalizeState({ tool: 'pen' }, prev);
+  assert.deepEqual(kept.panel, prev.panel, '旧事件没有 panel 时保留当前 panel');
+
+  const fromJson = Native.normalizeState({ panelJson: '{"x":5,"y":6,"w":520,"h":440}' }, prev);
+  assert.deepEqual(fromJson.panel, { x: 5, y: 6, w: 520, h: 440 });
+
+  const defaults = Native.normalizeState({}, {});
+  assert.deepEqual(defaults.panel, { x: null, y: null, w: 400, h: 320 });
+
+  const legacyNull = Native.normalizeState({ panel: { x: null, y: null, w: 10, h: -5 } }, prev);
+  assert.equal(legacyNull.panel.x, null);
+  assert.equal(legacyNull.panel.y, null);
+  assert.ok(legacyNull.panel.w >= 260);
+  assert.ok(legacyNull.panel.h >= 200);
+
+  const invalid = Native.normalizeState({ panel: { x: 'bad', y: NaN, w: 'bad', h: 0 } }, prev);
+  assert.equal(invalid.panel.x, null);
+  assert.equal(invalid.panel.y, null);
+  assert.equal(invalid.panel.w, 400);
+  assert.equal(invalid.panel.h, 320);
+
+  const adapter = Native.createAdapter({ Capacitor: makeCap(makeMockPlugin().plugin) });
+  const normalized = adapter.normalizeState({ panel: { x: 1, y: 2, w: 300, h: 320 } }, prev);
+  assert.deepEqual(normalized.panel, { x: 1, y: 2, w: 300, h: 320 });
+});
+
+test('syncState 返回原生夹紧后的 panel 时，normalizeState 使用最新 panel', async () => {
+  const { plugin, calls } = makeMockPlugin();
+  plugin.syncState = async args => {
+    calls.syncState.push(args);
+    return {
+      strokesJson: '[]', tool: 'pen', color: '#1f2329', size: 4,
+      panel: { x: 388, y: 814.5, w: 400, h: 320 }, reason: 'sync'
+    };
+  };
+  const adapter = Native.createAdapter({ Capacitor: makeCap(plugin) });
+  const res = await adapter.syncState({ strokes: [], panel: { x: null, y: null, w: 400, h: 320 } });
+  assert.equal(calls.syncState.length, 1);
+  assert.equal(calls.syncState[0].panel.x, null);
+  assert.deepEqual(res.panel, { x: 388, y: 814.5, w: 400, h: 320 });
+  const next = adapter.normalizeState(res, { panel: { x: null, y: null, w: 400, h: 320 } });
+  assert.deepEqual(next.panel, { x: 388, y: 814.5, w: 400, h: 320 });
+});
+
 test('插件失败回退：open 拒绝或监听失败只提示一次并标记不可用', async () => {
   const fallbackReasons = [];
   const { plugin } = makeMockPlugin();
@@ -225,7 +294,17 @@ test('前端接入与 Android 注册：脚本顺序、同步接口、原生插�
   assert.match(scratchpad, /flushExamDraftForScratchpad/);
   assert.match(scratchpad, /syncNativeState\(\)/);
   assert.match(scratchpad, /applyNativeState/);
+  assert.match(scratchpad, /applyNativeState\(res \|\| \{\}\)/);
+  assert.match(scratchpad, /applyNativeSyncResult/);
+  assert.match(scratchpad, /state\.panel = next\.panel/);
   assert.match(scratchpad, /reason === 'close' \|\| reason === 'button' \|\| reason === 'back'/);
+  assert.match(read('android/app/src/main/java/com/qione/mathquiz/NativeScratchpadPlugin.java'), /JSObject ret = statePayload\("open"\)/);
+  const overlayJava = read('android/app/src/main/java/com/qione/mathquiz/NativeScratchpadOverlay.java');
+  assert.match(overlayJava, /refreshHostInsets/);
+  assert.match(overlayJava, /android\.R\.id\.content|hostView\(\)/);
+  assert.match(overlayJava, /拖动调整画板大小/);
+  assert.match(overlayJava, /onTitleTouch/);
+  assert.match(overlayJava, /onResizeTouch/);
   assert.match(read('js/app.js'), /window\.flushExamDraftForScratchpad\s*=\s*function/);
 
   const main = read('android/app/src/main/java/com/qione/mathquiz/MainActivity.java');
@@ -243,7 +322,9 @@ test('前端接入与 Android 注册：脚本顺序、同步接口、原生插�
   assert.ok(fs.existsSync(path.join(root, 'android/app/src/main/java/com/qione/mathquiz/NativeScratchpadOverlay.java')));
   assert.ok(fs.existsSync(path.join(root, 'android/app/src/main/java/com/qione/mathquiz/ScratchpadCanvasView.java')));
   assert.ok(fs.existsSync(path.join(root, 'android/app/src/main/java/com/qione/mathquiz/PalmGuard.java')));
+  assert.ok(fs.existsSync(path.join(root, 'android/app/src/main/java/com/qione/mathquiz/ScratchpadPanel.java')));
   assert.ok(fs.existsSync(path.join(root, 'android/app/src/test/java/com/qione/mathquiz/ScratchpadModelTest.java')));
+  assert.ok(fs.existsSync(path.join(root, 'android/app/src/test/java/com/qione/mathquiz/ScratchpadPanelTest.java')));
 
   const manifest = read('android/app/src/main/AndroidManifest.xml');
   const perms = [...manifest.matchAll(/<uses-permission[^>]*android:name="([^"]+)"/g)].map(m => m[1]);

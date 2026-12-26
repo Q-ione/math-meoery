@@ -1,8 +1,10 @@
 package com.qione.mathquiz;
 
+import android.content.res.Configuration;
 import android.view.ViewGroup;
 import android.view.ViewParent;
 import android.webkit.WebView;
+import android.widget.FrameLayout;
 import androidx.activity.OnBackPressedCallback;
 import androidx.appcompat.app.AppCompatActivity;
 import com.getcapacitor.JSObject;
@@ -47,6 +49,9 @@ public class NativeScratchpadPlugin extends Plugin {
             model.setTool(obj.optString("tool", ScratchpadModel.DEFAULT_TOOL));
             model.setColor(obj.optString("color", ScratchpadModel.DEFAULT_COLOR));
             model.setSize((float) obj.optDouble("size", ScratchpadModel.DEFAULT_SIZE));
+            if (obj.has("panel")) {
+                model.setPanel(ScratchpadPanel.fromJson(obj.optJSONObject("panel")));
+            }
         } catch (Exception ignored) {
         }
     }
@@ -71,6 +76,7 @@ public class NativeScratchpadPlugin extends Plugin {
             obj.put("tool", model.getTool());
             obj.put("color", model.getColor());
             obj.put("size", (double) model.getSize());
+            obj.put("panel", ScratchpadPanel.toJson(model.getPanel()));
             byte[] data = obj.toString().getBytes(StandardCharsets.UTF_8);
             File parent = tempFile.getParentFile();
             if (parent != null && !parent.exists()) parent.mkdirs();
@@ -88,6 +94,7 @@ public class NativeScratchpadPlugin extends Plugin {
             data.put("tool", model.getTool());
             data.put("color", model.getColor());
             data.put("size", (double) model.getSize());
+            data.put("panel", ScratchpadPanel.toJson(model.getPanel()));
             if (reason != null) data.put("reason", reason);
         } catch (Exception ignored) {
         }
@@ -111,6 +118,18 @@ public class NativeScratchpadPlugin extends Plugin {
         if (call.getData().has("size")) {
             Double size = call.getDouble("size", null);
             if (size != null) model.setSize(size.floatValue());
+        }
+        JSONObject panelObj = call.getData().optJSONObject("panel");
+        if (panelObj != null) {
+            model.setPanel(ScratchpadPanel.fromJson(panelObj));
+        } else {
+            String panelJson = call.getString("panelJson", null);
+            if (panelJson != null) {
+                try {
+                    model.setPanel(ScratchpadPanel.fromJson(new JSONObject(panelJson)));
+                } catch (Exception ignored) {
+                }
+            }
         }
     }
 
@@ -160,8 +179,9 @@ public class NativeScratchpadPlugin extends Plugin {
         }
         ViewParent parent = overlay.getParent();
         if (parent == null) {
-            ViewGroup decor = (ViewGroup) activity.getWindow().getDecorView();
-            decor.addView(overlay, new ViewGroup.LayoutParams(
+            ViewGroup host = activity.findViewById(android.R.id.content);
+            if (host == null) host = (ViewGroup) activity.getWindow().getDecorView();
+            host.addView(overlay, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
             ));
@@ -213,7 +233,7 @@ public class NativeScratchpadPlugin extends Plugin {
                 overlay.resetStatus();
                 addBackCallback();
                 saveTempState();
-                JSObject ret = new JSObject();
+                JSObject ret = statePayload("open");
                 ret.put("opened", true);
                 call.resolve(ret);
             } catch (Exception e) {
@@ -259,6 +279,12 @@ public class NativeScratchpadPlugin extends Plugin {
     @PluginMethod
     public void getState(PluginCall call) {
         call.resolve(statePayload("get"));
+    }
+
+    @Override
+    protected void handleOnConfigurationChanged(Configuration newConfig) {
+        super.handleOnConfigurationChanged(newConfig);
+        if (overlay != null) overlay.onHostConfigurationChanged();
     }
 
     @Override

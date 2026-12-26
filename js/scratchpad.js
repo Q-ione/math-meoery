@@ -499,9 +499,22 @@
       }
     } catch (e) {}
   }
+  function applyNativeSyncResult(res) {
+    if (!res || typeof res !== 'object' || !nativeAdapter || !nativeAdapter.available) return;
+    try {
+      const next = nativeAdapter.normalizeState(res, state);
+      if (next.panel) {
+        state.panel = next.panel;
+        saveNow();
+      }
+    } catch (e) {}
+  }
   function syncNativeState() {
     if (!isNativeMode()) return;
-    try { nativeAdapter.syncState(getState()); } catch (e) {}
+    try {
+      const res = nativeAdapter.syncState(getState());
+      if (res && typeof res.then === 'function') res.then(applyNativeSyncResult).catch(() => {});
+    } catch (e) {}
   }
   function applyNativeState(payload) {
     if (!nativeAdapter || !nativeAdapter.available) return;
@@ -510,6 +523,7 @@
     state.tool = next.tool;
     state.color = next.color;
     state.size = next.size;
+    state.panel = next.panel;
     state.history = [];
     state.future = [];
     const reason = payload && payload.reason;
@@ -567,7 +581,8 @@
     nativeAdapter.init(applyNativeState).then(ok => {
       if (!ok || !nativeAdapter.available) throw new Error('native-unavailable');
       return nativeAdapter.open(getState());
-    }).then(() => {
+    }).then(res => {
+      applyNativeState(res || {});
       nativeOpen = true;
       state.open = true;
       if (panel) panel.hidden = true;

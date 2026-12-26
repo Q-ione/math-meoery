@@ -1540,7 +1540,6 @@ function renderExam(){
   $('#viewWrap').innerHTML = `<div class="page-head"><h2>试卷答题中</h2><p>共 ${q.length} 题，满分 ${exam.full} 分${exam.mode==='real'?'（浙江专升本高数标准卷）':exam.mode==='ai'?'（AI 智能组卷）':''} · 客观题自动判分，计算/综合题对照答案按步骤自评</p></div>
   <div class="exam-toolbar">
     <button class="btn btn-outline btn-sm" id="eExitExam">← 退出考试</button>
-    <button class="btn btn-outline btn-sm" id="eExportPdf">⬇ 导出 PDF（打印）</button>
     <button class="btn btn-outline btn-sm" id="eExportWord">⬇ 导出 Word</button>
     <span class="exam-toolbar-tip">导出空白试卷（含题目与答题区，不含答案）</span>
   </div>
@@ -1609,9 +1608,14 @@ function bindExamEvents(){
   }));
   // 退出考试：复用 navigate 的草稿保存与未提交确认逻辑
   if($('#eExitExam')) $('#eExitExam').addEventListener('click',()=>{ navigate('dashboard'); });
-  // 导出空白试卷（PDF 打印 / Word）
-  if($('#eExportPdf')) $('#eExportPdf').addEventListener('click',()=>{ if(window.ExamExport) window.ExamExport.exportPDF(exam); });
-  if($('#eExportWord')) $('#eExportWord').addEventListener('click',()=>{ if(window.ExamExport) window.ExamExport.exportWord(exam); });
+  // 导出空白试卷（仅 Word）
+  if($('#eExportWord')) $('#eExportWord').addEventListener('click', async ()=>{
+    const btn=$('#eExportWord');
+    if(btn && btn.disabled) return;
+    if(btn) btn.disabled=true;
+    try { if(window.ExamExport) await window.ExamExport.exportWord(exam); }
+    finally { if(btn) btn.disabled=false; }
+  });
   $('#eSubmit').addEventListener('click',()=>{
     const objUn=exam.questions.filter(x=>x.autoJudge&&(exam.answers[x.id]===undefined||exam.answers[x.id]===''));
     const subUn=exam.questions.filter(x=>!x.autoJudge&&exam.selfEval[x.id]===undefined);
@@ -1750,11 +1754,16 @@ async function submitExam(){
       <div style="font-size:13px;color:var(--muted);margin-top:6px">解析：${mhtml(r.q.analysis)}</div>
     </div>`;
     }).join('')}
-    <div class="btn-row" style="margin-top:20px"><button class="btn btn-primary" id="eAgain">再组一卷</button><button class="btn btn-outline" id="eExportPdf2">⬇ 导出 PDF</button><button class="btn btn-outline" id="eExportWord2">⬇ 导出 Word</button><button class="btn btn-outline" id="eHome">返回总览</button></div>
+    <div class="btn-row" style="margin-top:20px"><button class="btn btn-primary" id="eAgain">再组一卷</button><button class="btn btn-outline" id="eExportWord2">⬇ 导出 Word</button><button class="btn btn-outline" id="eHome">返回总览</button></div>
   </div>`;
   $('#eAgain').addEventListener('click',renderExamSetup);
-  if($('#eExportPdf2')) $('#eExportPdf2').addEventListener('click',()=>{ if(window.ExamExport) window.ExamExport.exportPDF(exam); });
-  if($('#eExportWord2')) $('#eExportWord2').addEventListener('click',()=>{ if(window.ExamExport) window.ExamExport.exportWord(exam); });
+  if($('#eExportWord2')) $('#eExportWord2').addEventListener('click', async ()=>{
+    const btn=$('#eExportWord2');
+    if(btn && btn.disabled) return;
+    if(btn) btn.disabled=true;
+    try { if(window.ExamExport) await window.ExamExport.exportWord(exam); }
+    finally { if(btn) btn.disabled=false; }
+  });
   $('#eHome').addEventListener('click',()=>navigate('dashboard'));
 }
 
@@ -1837,7 +1846,13 @@ function renderBank(){
   $('#bSource').addEventListener('change',e=>{bankFilter.source=e.target.value;draw();});
   $('#bKw').addEventListener('input',e=>{bankFilter.kw=e.target.value;draw();});
   $('#bAdd').addEventListener('click',()=>openQuestionForm(null));
-  $('#bExport').addEventListener('click',exportBank);
+  $('#bExport').addEventListener('click', async ()=>{
+  const btn=$('#bExport');
+  if(btn && btn.disabled) return;
+  if(btn) btn.disabled=true;
+  try { await exportBank(); }
+  finally { if(btn) btn.disabled=false; }
+});
   $('#bImport').addEventListener('click',importBank);
   $('#bReset').addEventListener('click',()=>{
     modal('重置题库',`<p>将题库恢复为初始 ${QUESTION_BANK.length} 道内置题，你的做题记录和错题会保留；自行新增、导入或 AI 保存的题目（包括自建题）将被清除。确定吗？</p>`,'<button class="btn btn-outline" data-close>取消</button><button class="btn btn-danger" id="confirmReset">确认重置</button>');
@@ -1988,18 +2003,61 @@ function openQuestionForm(qid){
     }catch(err){ handleSaveError(err,'题库保存失败'); }
   });
 }
-function exportBank(){
+async function exportBank(){
   const list=window.QuestionModel
     ? QuestionModel.normalizeQuestions(STORE.data.questions,{builtinQuestions:QUESTION_BANK})
     : STORE.data.questions;
-  const blob=new Blob([JSON.stringify(list,null,2)],{type:'application/json'});
-  const a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download='高数题库_'+new Date().toISOString().slice(0,10)+'.json'; a.click();
-  setTimeout(()=>{ try{ URL.revokeObjectURL(a.href); }catch(e){} },1000);
-  toast('题库已导出','success');
+  const text=JSON.stringify(list,null,2);
+  const fileName='高数题库_'+new Date().toISOString().slice(0,10)+'.json';
+  try{
+    let res;
+    if(window.NativeFiles && typeof window.NativeFiles.exportFile==='function'){
+      res=await window.NativeFiles.exportFile({fileName,mimeType:'application/json',text,title:'分享题库 JSON'});
+    }else{
+      const blob=new Blob([text],{type:'application/json'});
+      const a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download=fileName; a.click();
+      setTimeout(()=>{ try{ URL.revokeObjectURL(a.href); }catch(e){} },1000);
+      res={mode:'download'};
+    }
+    toast(res && res.mode==='share' ? '已生成题库文件，已打开分享面板' : '题库已导出','success');
+  }catch(err){
+    toast('题库导出失败：'+((err && err.message) || '请重试'),'error');
+  }
+}
+async function pickJsonInto(textareaSel, fileNameSel, btn){
+  if(!window.NativeFiles || typeof window.NativeFiles.pickJsonFile!=='function'){
+    toast('当前环境不支持选择文件，请使用粘贴文本导入','error');
+    return;
+  }
+  if(btn && btn.disabled) return;
+  if(btn) btn.disabled=true;
+  try{
+    const res=await window.NativeFiles.pickJsonFile();
+    if(!res || res.cancelled){
+      toast('已取消选择文件');
+      return;
+    }
+    let parsed;
+    try{ parsed=JSON.parse(res.content); }
+    catch(e){ toast('所选文件不是有效的 JSON，请重新选择','error'); return; }
+    const ta=document.querySelector(textareaSel);
+    if(ta) ta.value=res.content;
+    const nameEl=document.querySelector(fileNameSel);
+    if(nameEl) nameEl.textContent=res.fileName || '已选择文件';
+    toast('已读取 '+(res.fileName || 'JSON 文件')+'，请点击导入','success');
+  }catch(err){
+    toast('读取文件失败：'+((err && err.message) || '请重试'),'error');
+  }finally{
+    if(btn) btn.disabled=false;
+  }
 }
 function importBank(){
-  modal('导入题目','<p style="margin-bottom:10px;color:var(--muted)">粘贴 JSON 格式的题目数组（与导出格式相同）。导入会校验字段、跳过非法或重复题，不覆盖内置题库；旧题缺少满分、评分要点、来源、可接受写法时会补默认值。</p><textarea id="impText" style="min-height:180px" placeholder=\'[{"chapter":1,"type":"choice","stem":"...","options":["...","..."],"answer":"A","kp":"k1","difficulty":2,"analysis":"...","source":"custom"}]\'></textarea>',
+  modal('导入题目','<p style="margin-bottom:10px;color:var(--muted)">选择或粘贴 JSON 格式的题目数组（与导出格式相同）。导入会校验字段、跳过非法或重复题，不覆盖内置题库；旧题缺少满分、评分要点、来源、可接受写法时会补默认值。</p>'+
+    '<div class="field"><label>选择 JSON 文件</label><button type="button" class="btn btn-outline btn-sm" id="impPick">选择 JSON 文件</button> <span id="impFileName" style="color:var(--muted);font-size:13px"></span></div>'+
+    '<textarea id="impText" style="min-height:180px" placeholder=\'[{"chapter":1,"type":"choice","stem":"...","options":["...","..."],"answer":"A","kp":"k1","difficulty":2,"analysis":"...","source":"custom"}]\'></textarea>',
     '<button class="btn btn-outline" data-close>取消</button><button class="btn btn-primary" id="impGo">导入</button>', true);
+  const pickBtn=$('#impPick');
+  if(pickBtn) pickBtn.addEventListener('click',()=>pickJsonInto('#impText','#impFileName',pickBtn));
   $('#impGo').addEventListener('click', async ()=>{
     const qm=window.QuestionModel;
     const builtinIds=new Set(QUESTION_BANK.map(q=>String(q.id)));
@@ -2468,13 +2526,21 @@ function renderSettings(){
     if(btn) btn.disabled = true;
     try{
       const payload = await window.DataBackup.createExport(backupAdapters());
-      const blob = new Blob([JSON.stringify(payload,null,2)],{type:'application/json'});
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
-      a.download = '高数学习数据_'+new Date().toISOString().slice(0,10)+'.json';
-      a.click();
-      setTimeout(()=>{ try{ URL.revokeObjectURL(a.href); }catch(e){} }, 1000);
-      toast('学习数据已导出','success');
+      const text = JSON.stringify(payload,null,2);
+      const fileName = '高数学习数据_'+new Date().toISOString().slice(0,10)+'.json';
+      let res;
+      if(window.NativeFiles && typeof window.NativeFiles.exportFile==='function'){
+        res = await window.NativeFiles.exportFile({fileName,mimeType:'application/json',text,title:'分享学习数据备份'});
+      }else{
+        const blob = new Blob([text],{type:'application/json'});
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = fileName;
+        a.click();
+        setTimeout(()=>{ try{ URL.revokeObjectURL(a.href); }catch(e){} }, 1000);
+        res = { mode: 'download' };
+      }
+      toast(res && res.mode==='share' ? '已生成学习数据文件，已打开分享面板' : '学习数据已导出','success');
     }catch(err){
       toast('导出失败：'+((err && err.message) || '未知错误'),'error');
     }finally{
@@ -2484,20 +2550,11 @@ function renderSettings(){
   $('#setImport').addEventListener('click',()=>{
     modal('导入学习数据',
       '<p class="set-hint">选择或粘贴此前导出的 JSON 备份文件。导入前会自动保留当前数据，格式或版本校验失败、写入中断时自动回滚；将恢复做题记录、错题、掌握度、背诵、成绩摘要、自建题、AI 缓存、设置、试卷历史及历次作答、错题复习状态、未交卷考试草稿与草稿纸。已保存的 API Key 不受影响，迁移自动备份不会作为正式数据导入。</p>'+
-      '<div class="field"><label>选择备份文件（.json）</label><input type="file" id="impDataFile" accept=".json,application/json"></div>'+
+      '<div class="field"><label>选择备份文件（.json）</label><button type="button" class="btn btn-outline btn-sm" id="impDataPick">选择 JSON 文件</button> <span id="impDataFileName" style="color:var(--muted);font-size:13px"></span></div>'+
       '<textarea id="impDataText" style="min-height:180px" placeholder="粘贴导出的 JSON..."></textarea>',
       '<button class="btn btn-outline" data-close>取消</button><button class="btn btn-primary" id="impDataGo">导入</button>', true);
-    const fileInput = $('#impDataFile');
-    if(fileInput){
-      fileInput.addEventListener('change', ()=>{
-        const f = fileInput.files && fileInput.files[0];
-        if(!f) return;
-        const reader = new FileReader();
-        reader.onload = ()=>{ const ta = $('#impDataText'); if(ta) ta.value = String(reader.result || ''); };
-        reader.onerror = ()=>toast('读取备份文件失败','error');
-        reader.readAsText(f);
-      });
-    }
+    const pickBtn = $('#impDataPick');
+    if(pickBtn) pickBtn.addEventListener('click',()=>pickJsonInto('#impDataText','#impDataFileName',pickBtn));
     $('#impDataGo').addEventListener('click', async ()=>{
       const btn = $('#impDataGo');
       if(btn) btn.disabled = true;

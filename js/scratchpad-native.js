@@ -74,15 +74,28 @@
     return out;
   }
 
+  var MIN_PANEL_W = 260;
+  var MIN_PANEL_H = 200;
+
   function clonePanel(panel) {
     if (!panel || typeof panel !== 'object') {
       return { x: DEFAULT_PANEL.x, y: DEFAULT_PANEL.y, w: DEFAULT_PANEL.w, h: DEFAULT_PANEL.h };
     }
+    var rawX = panel.x;
+    var rawY = panel.y;
+    var x = (rawX === null || rawX === undefined || rawX === '') ? NaN : Number(rawX);
+    var y = (rawY === null || rawY === undefined || rawY === '') ? NaN : Number(rawY);
+    var w = Number(panel.w);
+    var h = Number(panel.h);
+    if (!isFinite(x)) x = null;
+    if (!isFinite(y)) y = null;
+    if (!isFinite(w) || w <= 0) w = DEFAULT_PANEL.w;
+    if (!isFinite(h) || h <= 0) h = DEFAULT_PANEL.h;
     return {
-      x: typeof panel.x === 'number' ? panel.x : null,
-      y: typeof panel.y === 'number' ? panel.y : null,
-      w: Math.max(260, Number(panel.w) || DEFAULT_PANEL.w),
-      h: Math.max(200, Number(panel.h) || DEFAULT_PANEL.h)
+      x: x,
+      y: y,
+      w: Math.max(MIN_PANEL_W, w),
+      h: Math.max(MIN_PANEL_H, h)
     };
   }
 
@@ -107,13 +120,21 @@
     var size = payload && payload.size !== undefined && isFinite(Number(payload.size)) && Number(payload.size) > 0
       ? Number(payload.size)
       : sanitizeSize(prev.size);
+    var panel = clonePanel(prev.panel);
+    if (payload && typeof payload === 'object') {
+      if (payload.panel && typeof payload.panel === 'object') {
+        panel = clonePanel(payload.panel);
+      } else if (typeof payload.panelJson === 'string') {
+        try { panel = clonePanel(JSON.parse(payload.panelJson)); } catch (e) {}
+      }
+    }
     return {
       open: typeof prev.open === 'boolean' ? prev.open : false,
       tool: tool,
       color: color,
       size: size,
       strokes: strokes,
-      panel: clonePanel(prev.panel)
+      panel: panel
     };
   }
 
@@ -123,7 +144,8 @@
       strokesJson: JSON.stringify(sanitizeStrokes(s.strokes || [])),
       tool: sanitizeTool(s.tool),
       color: isHexColor(s.color) ? s.color : DEFAULT_COLOR,
-      size: sanitizeSize(s.size)
+      size: sanitizeSize(s.size),
+      panel: clonePanel(s.panel)
     };
   }
 
@@ -254,8 +276,8 @@
 
     function syncState(state) {
       if (!det.available || failed) return Promise.resolve(false);
-      return callPlugin('syncState', serializeState(state)).then(function () {
-        return true;
+      return callPlugin('syncState', serializeState(state)).then(function (res) {
+        return (res && typeof res === 'object') ? res : true;
       }).catch(function () {
         markFailed('sync');
         return false;
@@ -281,6 +303,7 @@
     DEFAULT_COLOR: DEFAULT_COLOR,
     DEFAULT_SIZE: DEFAULT_SIZE,
     sanitizeStrokes: sanitizeStrokes,
+    clonePanel: clonePanel,
     normalizeState: normalizeState,
     serializeState: serializeState,
     resolvePlugin: resolvePlugin,
