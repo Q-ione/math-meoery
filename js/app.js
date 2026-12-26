@@ -1601,7 +1601,7 @@ function renderSettings(){
 
   <div class="card" style="max-width:820px">
     <h3 class="section-title"><span class="bar"></span>数据管理</h3>
-    <p class="set-hint">当前本地数据：做题 ${s.attempts} 题次 · 错题 ${s.wrongCount} 道 · 试卷历史 ${(STORE.data.examHistory||[]).length} 份 · 题库 ${s.total} 题。导出文件包含学习数据与题库（含自建题目），不包含 API Key。</p>
+    <p class="set-hint">当前本地数据：做题 ${s.attempts} 题次 · 错题 ${s.wrongCount} 道 · 成绩摘要 ${(STORE.data.examHistory||[]).length} 份 · 题库 ${s.total} 题。导出为带版本号的全量备份（含做题记录、错题、掌握度、背诵、自建题、AI 缓存、设置、试卷历史及历次作答、错题复习状态、未交卷草稿与草稿纸），不包含 API Key 与 OCR Key。</p>
     <div class="btn-row">
       <button class="btn btn-outline" id="setExport">导出学习数据</button>
       <button class="btn btn-outline" id="setImport">导入学习数据</button>
@@ -1701,62 +1701,102 @@ function renderSettings(){
   });
 
   // 数据管理
-  $('#setExport').addEventListener('click',()=>{
-    const { apiKey, ocr, ...safeSettings } = STORE.data.settings;
-    safeSettings.ocr = Object.assign({}, ocr, { apiKey: '' });
-    const payload = {
-      app: 'zsbk-math-quiz',
-      version: 1,
-      exportedAt: new Date().toISOString(),
-      data: { ...STORE.data, settings: safeSettings }
-    };
-    const blob = new Blob([JSON.stringify(payload,null,2)],{type:'application/json'});
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = '高数学习数据_'+new Date().toISOString().slice(0,10)+'.json';
-    a.click();
-    toast('学习数据已导出','success');
+  const backupAdapters = () => ({
+    storage: localStorage,
+    getMainData: () => STORE.data,
+    history: window.HistoryModule,
+    scratchpad: window.Scratchpad,
+    defaults: () => STORE.defaults(),
+    builtinQuestions: QUESTION_BANK,
+    bankVersion: (typeof BANK_VERSION !== 'undefined') ? BANK_VERSION : 1
+  });
+  $('#setExport').addEventListener('click', async ()=>{
+    const btn = $('#setExport');
+    if(btn) btn.disabled = true;
+    try{
+      const payload = await window.DataBackup.createExport(backupAdapters());
+      const blob = new Blob([JSON.stringify(payload,null,2)],{type:'application/json'});
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = '高数学习数据_'+new Date().toISOString().slice(0,10)+'.json';
+      a.click();
+      setTimeout(()=>{ try{ URL.revokeObjectURL(a.href); }catch(e){} }, 1000);
+      toast('学习数据已导出','success');
+    }catch(err){
+      toast('导出失败：'+((err && err.message) || '未知错误'),'error');
+    }finally{
+      if(btn) btn.disabled = false;
+    }
   });
   $('#setImport').addEventListener('click',()=>{
     modal('导入学习数据',
-      '<p class="set-hint">粘贴此前导出的学习数据 JSON 内容。导入会覆盖当前做题记录、错题本、知识点掌握度、背诵标记、试卷历史与题库（含自建题目）；已保存的 API Key 不受影响。</p><textarea id="impDataText" style="min-height:180px" placeholder="粘贴导出的 JSON..."></textarea>',
+      '<p class="set-hint">选择或粘贴此前导出的 JSON 备份文件。导入前会自动保留当前数据，格式或版本校验失败、写入中断时自动回滚；将恢复做题记录、错题、掌握度、背诵、成绩摘要、自建题、AI 缓存、设置、试卷历史及历次作答、错题复习状态、未交卷考试草稿与草稿纸。已保存的 API Key 与 OCR Key 不受影响，迁移自动备份不会作为正式数据导入。</p>'+
+      '<div class="field"><label>选择备份文件（.json）</label><input type="file" id="impDataFile" accept=".json,application/json"></div>'+
+      '<textarea id="impDataText" style="min-height:180px" placeholder="粘贴导出的 JSON..."></textarea>',
       '<button class="btn btn-outline" data-close>取消</button><button class="btn btn-primary" id="impDataGo">导入</button>', true);
-    $('#impDataGo').addEventListener('click',()=>{
+    const fileInput = $('#impDataFile');
+    if(fileInput){
+      fileInput.addEventListener('change', ()=>{
+        const f = fileInput.files && fileInput.files[0];
+        if(!f) return;
+        const reader = new FileReader();
+        reader.onload = ()=>{ const ta = $('#impDataText'); if(ta) ta.value = String(reader.result || ''); };
+        reader.onerror = ()=>toast('读取备份文件失败','error');
+        reader.readAsText(f);
+      });
+    }
+    $('#impDataGo').addEventListener('click', async ()=>{
+      const btn = $('#impDataGo');
+      if(btn) btn.disabled = true;
       try{
-        const obj = JSON.parse($('#impDataText').value);
-        const data = obj && obj.data && typeof obj.data==='object' ? obj.data : obj;
-        if(!data || typeof data!=='object' || Array.isArray(data)) throw new Error('格式不正确');
-        if(!Array.isArray(data.questions) || !data.questions.length) throw new Error('缺少题库数据');
-        const d = STORE.defaults();
-        ['records','wrong','mastery','recite','examHistory','aiGenerated'].forEach(k=>{ if(data[k]!==undefined) d[k] = data[k]; });
-        d.questions = data.questions;
-        if(data.settings && typeof data.settings==='object'){
-          const keepOcrKey = (STORE.data.settings.ocr && STORE.data.settings.ocr.apiKey) || '';
-          d.settings = Object.assign({}, d.settings, data.settings, { apiKey: STORE.data.settings.apiKey });
-          if(data.settings.ocr) d.settings.ocr = Object.assign({}, d.settings.ocr || {}, { apiKey: keepOcrKey });
-          else d.settings.ocr = Object.assign({}, STORE.data.settings.ocr || SETTINGS_DEFAULTS.ocr);
-        }
-        STORE.data = d; STORE.save();
+        const text = $('#impDataText').value;
+        if(!text || !text.trim()) throw new Error('请选择或粘贴备份内容');
+        const obj = JSON.parse(text);
+        const res = await window.DataBackup.importPayload(backupAdapters(), obj);
+        STORE.data = res.mainData;
+        STORE.data.settings = Object.assign({}, SETTINGS_DEFAULTS, STORE.data.settings || {});
+        STORE.data.settings.ocr = Object.assign({}, SETTINGS_DEFAULTS.ocr, STORE.data.settings.ocr || {});
+        exam = null;
         closeModal(); applyTheme(); updateBadges(); renderSettings();
         toast('学习数据已导入','success');
-      }catch(err){ toast('导入失败：'+err.message,'error'); }
+      }catch(err){
+        toast('导入失败：'+((err && err.message) || '格式错误'),'error');
+        if(btn) btn.disabled = false;
+      }
     });
   });
   $('#setClearRecords').addEventListener('click',()=>{
-    modal('清空做题记录','<p>将清空做题记录、错题本、知识点掌握度、背诵标记、试卷历史与 AI 出题缓存；题库与设置保持不变。此操作不可撤销。</p>',
+    modal('清空做题记录','<p>将清空全部学习数据：做题记录、错题本、知识点掌握度、背诵标记、成绩摘要、AI 出题缓存、试卷历史及历次作答、错题复习状态、未交卷考试草稿、草稿纸内容与迁移备份；题库（含自建题）与设置保持不变。此操作不可撤销。</p>',
       '<button class="btn btn-outline" data-close>取消</button><button class="btn btn-danger" id="confirmClearRecords">确认清空</button>');
-    $('#confirmClearRecords').addEventListener('click',()=>{
-      const d = STORE.data;
-      d.records = []; d.wrong = {}; d.mastery = {}; d.recite = {}; d.examHistory = []; d.aiGenerated = [];
-      STORE.save(); closeModal(); updateBadges(); renderSettings(); toast('做题记录已清空','success');
+    $('#confirmClearRecords').addEventListener('click', async ()=>{
+      const btn = $('#confirmClearRecords');
+      if(btn) btn.disabled = true;
+      try{
+        const res = await window.DataBackup.clearLearningData(backupAdapters());
+        STORE.data = res.mainData;
+        exam = null;
+        closeModal(); updateBadges(); renderSettings(); toast('做题记录已清空','success');
+      }catch(err){
+        toast('清空失败：'+((err && err.message) || '未知错误'),'error');
+        if(btn) btn.disabled = false;
+      }
     });
   });
   $('#setResetAll').addEventListener('click',()=>{
-    modal('恢复全部默认','<p>将清空所有本地学习数据并把题库恢复为初始题库，外观、刷题偏好与 AI 接口配置（含 API Key）也会重置为默认值。此操作不可撤销。</p>',
+    modal('恢复全部默认','<p>将清空所有本地学习数据（含试卷历史、未交卷草稿、草稿纸与迁移备份），把题库恢复为初始题库（自建题也会清除），外观、刷题偏好与 AI/OCR 接口配置（含 Key）也会重置为默认值。此操作不可撤销。</p>',
       '<button class="btn btn-outline" data-close>取消</button><button class="btn btn-danger" id="confirmResetAll">确认恢复</button>');
-    $('#confirmResetAll').addEventListener('click',()=>{
-      STORE.data = STORE.defaults(); STORE.save();
-      applyTheme(); closeModal(); updateBadges(); renderSettings(); toast('已恢复全部默认','success');
+    $('#confirmResetAll').addEventListener('click', async ()=>{
+      const btn = $('#confirmResetAll');
+      if(btn) btn.disabled = true;
+      try{
+        const res = await window.DataBackup.resetAllDefaults(backupAdapters());
+        STORE.data = res.mainData;
+        exam = null;
+        applyTheme(); closeModal(); updateBadges(); renderSettings(); toast('已恢复全部默认','success');
+      }catch(err){
+        toast('恢复失败：'+((err && err.message) || '未知错误'),'error');
+        if(btn) btn.disabled = false;
+      }
     });
   });
 }

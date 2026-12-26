@@ -156,7 +156,7 @@
 
     ctx = canvas.getContext('2d', { desynchronized: true }); // 低延迟绘制
     renderTools();
-    btnClearDraft.addEventListener('click', clearDraft);
+    btnClearDraft.addEventListener('click', () => clearDraft());
     btnClose.addEventListener('click', () => toggle(false));
     fab.addEventListener('click', () => toggle());
     on(window, 'pagehide', saveNow);
@@ -265,14 +265,14 @@
     scheduleSave();
     showToast('已清空，可撤销');
   }
-  function clearDraft() {
+  function clearDraft(silent) {
     state.strokes = [];
     state.history = [];
     state.future = [];
     try { localStorage.removeItem(STORAGE_KEY); } catch (e) {}
-    redraw();
-    toolsEl._updateTools();
-    showToast('草稿已清除');
+    if (ctx && canvas) redraw();
+    if (toolsEl && toolsEl._updateTools) toolsEl._updateTools();
+    if (!silent) showToast('草稿已清除');
   }
 
   /* ---------- 绘制核心：中点二次贝塞尔平滑 + 压感线宽 ---------- */
@@ -654,14 +654,56 @@
     state.strokes = strokes.filter(st => st && Array.isArray(st.points) && st.points.length);
     state.history = [];
     state.future = [];
-    redraw();
+    if (ctx && canvas) redraw();
     if (toolsEl && toolsEl._updateTools) toolsEl._updateTools();
     saveNow();
     return true;
   }
+  // 全量备份用：导出/恢复草稿纸完整状态（含笔迹、工具、面板）
+  function getState() {
+    let strokes = [];
+    try { strokes = JSON.parse(JSON.stringify(state.strokes || [])); } catch (e) { strokes = []; }
+    return {
+      open: state.open,
+      tool: state.tool,
+      color: state.color,
+      size: state.size,
+      strokes,
+      panel: { x: state.panel.x, y: state.panel.y, w: state.panel.w, h: state.panel.h }
+    };
+  }
+  function restoreState(s) {
+    if (!s || typeof s !== 'object') return false;
+    if (typeof s.open === 'boolean') state.open = s.open;
+    if (s.tool === 'pen' || s.tool === 'eraser') state.tool = s.tool;
+    if (COLORS.some(c => c.value === s.color)) state.color = s.color;
+    if (SIZES.some(x => x.v === s.size)) state.size = s.size;
+    state.strokes = Array.isArray(s.strokes)
+      ? s.strokes.filter(st => st && Array.isArray(st.points) && st.points.length)
+      : [];
+    if (s.panel && typeof s.panel === 'object') {
+      state.panel.w = Math.max(MIN_W, Number(s.panel.w) || 400);
+      state.panel.h = Math.max(MIN_H, Number(s.panel.h) || 320);
+      state.panel.x = typeof s.panel.x === 'number' ? s.panel.x : null;
+      state.panel.y = typeof s.panel.y === 'number' ? s.panel.y : null;
+    }
+    state.history = [];
+    state.future = [];
+    if (panel && fab) {
+      panel.hidden = !state.open;
+      fab.setAttribute('aria-expanded', String(state.open));
+      fab.setAttribute('title', state.open ? '收起草稿纸' : '打开草稿纸');
+      applyPanel();
+    }
+    if (toolsEl && toolsEl._updateTools) toolsEl._updateTools();
+    saveNow();
+    if (rafId) cancelAnimationFrame(rafId);
+    if (state.open && canvas) rafId = requestAnimationFrame(() => { rafId = null; resizeCanvas(); });
+    return true;
+  }
 
   // 暴露最小接口，便于需要时主动清理
-  window.Scratchpad = { destroy, toggle, clearDraft, exportPNG, getSnapshot, restoreSnapshot };
+  window.Scratchpad = { destroy, toggle, clearDraft, exportPNG, getSnapshot, restoreSnapshot, getState, restoreState };
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', init, { once: true });
   } else {

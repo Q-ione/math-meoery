@@ -544,9 +544,101 @@
     $('#rdBack').addEventListener('click', () => { redo = null; updateBadges(); renderWrongbook(); });
   }
 
+  /* ---------- 全量备份/恢复/清空：读取或替换全部试卷历史与错题复习状态 ---------- */
+  async function exportData() {
+    if (await ensureDB()) {
+      const [papers, attempts, metaRows] = await Promise.all([
+        getAll('papers'), getAll('attempts'), getAll('meta')
+      ]);
+      const meta = {};
+      (metaRows || []).forEach(row => {
+        if (row && row.key !== undefined) meta[row.key] = row.value;
+      });
+      return {
+        version: DATA_VERSION,
+        papers: papers || [],
+        attempts: attempts || [],
+        meta
+      };
+    }
+    const o = readFallback();
+    return {
+      version: DATA_VERSION,
+      papers: Array.isArray(o.papers) ? o.papers : [],
+      attempts: Array.isArray(o.attempts) ? o.attempts : [],
+      meta: isPlainMeta(o.meta)
+    };
+  }
+
+  function isPlainMeta(v) {
+    return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+  }
+
+  async function replaceAll(data) {
+    const src = data && typeof data === 'object' ? data : {};
+    const papers = Array.isArray(src.papers) ? JSON.parse(JSON.stringify(src.papers)) : [];
+    const attempts = Array.isArray(src.attempts) ? JSON.parse(JSON.stringify(src.attempts)) : [];
+    const meta = isPlainMeta(src.meta) ? JSON.parse(JSON.stringify(src.meta)) : {};
+    if (await ensureDB()) {
+      await new Promise((resolve, reject) => {
+        let t;
+        try { t = db.transaction(['papers', 'attempts', 'meta'], 'readwrite'); }
+        catch (e) { reject(e); return; }
+        try {
+          const ps = t.objectStore('papers'); ps.clear(); papers.forEach(p => ps.put(p));
+          const as = t.objectStore('attempts'); as.clear(); attempts.forEach(a => as.put(a));
+          const ms = t.objectStore('meta'); ms.clear();
+          Object.keys(meta).forEach(k => ms.put({ key: k, value: meta[k] }));
+        } catch (e) {
+          try { t.abort(); } catch (_) { /* 忽略 */ }
+          reject(e);
+          return;
+        }
+        t.oncomplete = () => resolve();
+        t.onerror = () => reject(t.error || new Error('transaction failed'));
+        t.onabort = () => reject(t.error || new Error('transaction abort'));
+      });
+      // 清掉可能残留的降级数据，避免切换存储方式时旧记录复活
+      try { localStorage.removeItem(FALLBACK_KEY); } catch (e) { /* 忽略 */ }
+      return;
+    }
+    try {
+      localStorage.setItem(FALLBACK_KEY, JSON.stringify({
+        version: DATA_VERSION, papers, attempts, meta
+      }));
+    } catch (e) {
+      throw new Error('历史记录写入失败：' + ((e && e.message) || '存储空间不足'));
+    }
+  }
+
+  async function clearAll() {
+    if (await ensureDB()) {
+      await new Promise((resolve, reject) => {
+        let t;
+        try { t = db.transaction(['papers', 'attempts', 'meta'], 'readwrite'); }
+        catch (e) { reject(e); return; }
+        try {
+          t.objectStore('papers').clear();
+          t.objectStore('attempts').clear();
+          t.objectStore('meta').clear();
+        } catch (e) {
+          try { t.abort(); } catch (_) { /* 忽略 */ }
+          reject(e);
+          return;
+        }
+        t.oncomplete = () => resolve();
+        t.onerror = () => reject(t.error || new Error('transaction failed'));
+        t.onabort = () => reject(t.error || new Error('transaction abort'));
+      });
+    }
+    try { localStorage.removeItem(FALLBACK_KEY); } catch (e) { /* 忽略 */ }
+  }
+
   window.HistoryModule = {
     VERSION: DATA_VERSION,
+    FALLBACK_KEY, DB_NAME,
     savePaper, saveAttempt, deletePaperCascade, buildWrongRecords,
+    exportData, replaceAll, clearAll,
     renderHistory, renderWrongbook,
     // 供 app.js 在判分与组卷时调用
     isFallback: () => useFallback
