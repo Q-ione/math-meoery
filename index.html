@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content">
 <title>专升本高数刷题宝 · 浙江专升本项目</title>
 <script>
   /* 提前读取小设置中的主题，避免异步加载数据前明显闪烁 */
@@ -73,15 +73,35 @@
   <!-- 主内容 -->
   <main class="main">
     <header class="topbar">
-      <button class="menu-toggle" id="menuToggle">☰</button>
+      <button class="menu-toggle" id="menuToggle" aria-label="打开导航菜单">☰</button>
       <div class="topbar-title" id="topbarTitle">学习总览</div>
       <div class="topbar-stats" id="topbarStats"></div>
     </header>
+    <div class="mobile-subnav" id="mobileSubnav" aria-label="二级导航" hidden></div>
     <div class="view-wrap" id="viewWrap">
       <div id="appLoading" style="display:flex;align-items:center;justify-content:center;min-height:50vh;color:var(--muted);font-size:14px">正在加载本地学习数据…</div>
     </div>
   </main>
 </div>
+
+<!-- 手机底部标签栏：5 个一级入口，二级入口显示在页面内分段按钮 -->
+<nav class="mobile-bottom-nav" id="mobileNav" aria-label="手机主导航">
+  <button type="button" class="mobile-tab" data-tab="learn" data-view="dashboard" aria-label="学习：学习总览">
+    <span class="mt-ico" aria-hidden="true">▦</span><span class="mt-label">学习</span>
+  </button>
+  <button type="button" class="mobile-tab" data-tab="practice" data-view="practice" aria-label="刷题：刷题模式、章节练习、AI 智能出题">
+    <span class="mt-ico" aria-hidden="true">✎</span><span class="mt-label">刷题</span>
+  </button>
+  <button type="button" class="mobile-tab" data-tab="wrong" data-view="wrong" aria-label="错题：错题本、错题重刷、错题复习">
+    <span class="mt-ico" aria-hidden="true">✕</span><span class="mt-label">错题</span>
+  </button>
+  <button type="button" class="mobile-tab" data-tab="exam" data-view="exam" aria-label="试卷：随机组卷、试卷历史">
+    <span class="mt-ico" aria-hidden="true">▧</span><span class="mt-label">试卷</span>
+  </button>
+  <button type="button" class="mobile-tab" data-tab="me" data-view="knowledge" aria-label="我的：知识点、背知识点、题库管理、设置">
+    <span class="mt-ico" aria-hidden="true">⚙</span><span class="mt-label">我的</span>
+  </button>
+</nav>
 
 <!-- 模态框容器 -->
 <div class="modal-root" id="modalRoot"></div>

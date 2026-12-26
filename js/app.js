@@ -357,6 +357,38 @@ const VIEW_TITLES = {
 };
 let currentView = 'dashboard';
 
+/* 手机底部标签栏分组：一级入口 5 个，二级入口通过页面内分段按钮到达 */
+const MOBILE_GROUPS = [
+  { id:'learn', label:'学习', ico:'▦', view:'dashboard', views:['dashboard'] },
+  { id:'practice', label:'刷题', ico:'✎', view:'practice', views:['practice','chapter','ai'] },
+  { id:'wrong', label:'错题', ico:'✕', view:'wrong', views:['wrong','weak','wrongbook'] },
+  { id:'exam', label:'试卷', ico:'▧', view:'exam', views:['exam','history'] },
+  { id:'me', label:'我的', ico:'⚙', view:'knowledge', views:['knowledge','recite','bank','settings'] }
+];
+const VIEW_GROUP = {};
+MOBILE_GROUPS.forEach(g => g.views.forEach(v => { VIEW_GROUP[v] = g.id; }));
+
+function syncMobileNav(view){
+  document.body.dataset.view = view || 'dashboard';
+  const groupId = VIEW_GROUP[view] || (view === 'quiz' ? 'practice' : 'learn');
+  $$('.mobile-tab').forEach(b => {
+    const active = b.dataset.tab === groupId;
+    b.classList.toggle('active', active);
+    if(active) b.setAttribute('aria-current','page'); else b.removeAttribute('aria-current');
+  });
+  const sub = document.getElementById('mobileSubnav');
+  if(!sub) return;
+  const g = MOBILE_GROUPS.find(x => x.id === groupId);
+  if(g && g.views.length > 1 && g.views.includes(view)){
+    sub.hidden = false;
+    sub.innerHTML = g.views.map(v => `<button type="button" class="mobile-subbtn${v===view?' active':''}" data-go="${v}"${v===view?' aria-current="page"':''}>${esc(VIEW_TITLES[v]||v)}</button>`).join('');
+    sub.querySelectorAll('.mobile-subbtn').forEach(b => b.addEventListener('click', () => navigate(b.dataset.go)));
+  } else {
+    sub.hidden = true;
+    sub.innerHTML = '';
+  }
+}
+
 function navigate(view, opts){
   // 答题中离开：先同步保存草稿，有作答内容时再确认一次（避免误触返回导致进度丢失）
   if(currentView==='exam' && exam && !exam.submitted && view!=='exam' && !(opts && opts.skipDraftGuard)){
@@ -364,7 +396,9 @@ function navigate(view, opts){
     if(hasExamWork(exam) && !confirm('当前作答尚未提交，确定离开吗？作答进度已自动保存，可稍后继续作答。')) return false;
   }
   currentView = view;
+  document.body.classList.remove('exam-answering');
   $$('.nav-item').forEach(n=>n.classList.toggle('active', n.dataset.view===view));
+  syncMobileNav(view);
   $('#topbarTitle').textContent = VIEW_TITLES[view] || '学习总览';
   $('#sidebar').classList.remove('open');
   renderView(view);
@@ -467,6 +501,8 @@ function startQuiz(questions, mode, title){
     mode, title, finished:false
   };
   currentView='quiz';
+  document.body.classList.remove('exam-answering');
+  syncMobileNav('quiz');
   $('#topbarTitle').textContent = title;
   renderQuiz();
 }
@@ -1171,6 +1207,7 @@ function resumeDraft(draft){
   examMode=exam.mode;
   currentView='exam';
   $$('.nav-item').forEach(n=>n.classList.toggle('active',n.dataset.view==='exam'));
+  syncMobileNav('exam');
   $('#topbarTitle').textContent=VIEW_TITLES.exam;
   $('#sidebar').classList.remove('open');
   renderExam();
@@ -1302,6 +1339,8 @@ function buildCustomExam(cfg){
   return qs;
 }
 function renderExamSetup(){
+  document.body.classList.remove('exam-answering');
+  syncMobileNav('exam');
   const d=STORE.data, isReal=examMode==='real';
   // 检测未完成草稿：在组卷页展示继续/放弃入口（不打断当前操作）
   const dLatest = window.ExamDraft ? (window.ExamDraft.list()[0] || null) : null;
@@ -1329,11 +1368,11 @@ function renderExamSetup(){
       <table style="width:100%;border-collapse:collapse;font-size:13px">
         <thead><tr style="color:var(--muted);text-align:left"><th>题型</th><th>题量</th><th>单题分值</th><th>小计</th></tr></thead>
         <tbody>
-          <tr><td>单选题</td><td>5 题</td><td>4 分</td><td><b>20 分</b></td></tr>
-          <tr><td>填空题</td><td>10 题</td><td>4 分</td><td><b>40 分</b></td></tr>
-          <tr><td>计算题</td><td>8 题</td><td>前4题7分 · 后4题8分</td><td><b>60 分</b></td></tr>
-          <tr><td>综合题</td><td>3 题</td><td>10 分</td><td><b>30 分</b></td></tr>
-          <tr style="border-top:2px solid var(--border);font-weight:700"><td>合计</td><td>26 题</td><td>—</td><td style="color:var(--primary)">150 分</td></tr>
+          <tr><td data-label="题型">单选题</td><td data-label="题量">5 题</td><td data-label="单题分值">4 分</td><td data-label="小计"><b>20 分</b></td></tr>
+          <tr><td data-label="题型">填空题</td><td data-label="题量">10 题</td><td data-label="单题分值">4 分</td><td data-label="小计"><b>40 分</b></td></tr>
+          <tr><td data-label="题型">计算题</td><td data-label="题量">8 题</td><td data-label="单题分值">前4题7分 · 后4题8分</td><td data-label="小计"><b>60 分</b></td></tr>
+          <tr><td data-label="题型">综合题</td><td data-label="题量">3 题</td><td data-label="单题分值">10 分</td><td data-label="小计"><b>30 分</b></td></tr>
+          <tr style="border-top:2px solid var(--border);font-weight:700"><td data-label="题型">合计</td><td data-label="题量">26 题</td><td data-label="单题分值">—</td><td data-label="小计" style="color:var(--primary)">150 分</td></tr>
         </tbody>
       </table>
       <p style="font-size:12px;color:var(--muted);margin:12px 0 0">章节配比：函数极限连续约21% · 微分34% · 积分23% · 级数9% · 微分方程7% · 向量6%；难度比 易:中:难 ≈ 2:5:3。客观题60分自动判分，主观题90分对照答案自评。</p>
@@ -1490,12 +1529,15 @@ async function startAIExam(){
   }
 }
 function renderExam(){
+  document.body.classList.add('exam-answering');
+  syncMobileNav('exam');
   const q=exam.questions;
   const secNames=['单选题','填空题','计算题','综合题'];
   const secCn=['一','二','三','四'];
   const scoreOf=sec=>sec==='计算题'?'(前4题每题7分，后4题每题8分)':sec==='综合题'?'(每题10分)':'(每题4分)';
   $('#viewWrap').innerHTML = `<div class="page-head"><h2>试卷答题中</h2><p>共 ${q.length} 题，满分 ${exam.full} 分${exam.mode==='real'?'（浙江专升本高数标准卷）':exam.mode==='ai'?'（AI 智能组卷）':''} · 客观题自动判分，计算/综合题对照答案按步骤自评</p></div>
   <div class="exam-toolbar">
+    <button class="btn btn-outline btn-sm" id="eExitExam">← 退出考试</button>
     <button class="btn btn-outline btn-sm" id="eExportPdf">⬇ 导出 PDF（打印）</button>
     <button class="btn btn-outline btn-sm" id="eExportWord">⬇ 导出 Word</button>
     <span class="exam-toolbar-tip">导出空白试卷（含题目与答题区，不含答案）</span>
@@ -1563,6 +1605,8 @@ function bindExamEvents(){
   $$('[data-eval]').forEach(b=>b.addEventListener('click',()=>{
     exam.selfEval[b.dataset.eval]=+b.dataset.v; markExamQuestion(b); scheduleDraftSave(); renderExam();
   }));
+  // 退出考试：复用 navigate 的草稿保存与未提交确认逻辑
+  if($('#eExitExam')) $('#eExitExam').addEventListener('click',()=>{ navigate('dashboard'); });
   // 导出空白试卷（PDF 打印 / Word）
   if($('#eExportPdf')) $('#eExportPdf').addEventListener('click',()=>{ if(window.ExamExport) window.ExamExport.exportPDF(exam); });
   if($('#eExportWord')) $('#eExportWord').addEventListener('click',()=>{ if(window.ExamExport) window.ExamExport.exportWord(exam); });
@@ -1758,12 +1802,12 @@ function renderBank(){
       const extra=q.type==='solve'?`<div style="font-size:11px;color:var(--muted)">满分 ${Number(q.fullScore)>0?q.fullScore:10} 分${q.rubric?' · 有评分要点':''}</div>`
         :(q.type==='fill'&&Array.isArray(q.acceptedAnswers)&&q.acceptedAnswers.length?`<div style="font-size:11px;color:var(--muted)">其他写法 ${q.acceptedAnswers.length} 个</div>`:'');
       return `<tr>
-      <td>${q.chapter}</td><td>${typeText}${extra}</td>
-      <td><span class="tag" style="${srcStyle}">${sourceLabel(src)}</span></td>
-      <td><div class="cell-stem" title="${esc(q.stem)}">${mhtml(q.stem)}</div></td>
-      <td><b style="color:var(--primary)">${mhtml(q.answer)}</b></td>
-      <td>${esc(kpName(q.kp))}</td><td><span class="tag diff-${q.difficulty}">${diffText[q.difficulty]}</span></td>
-      <td><button class="btn btn-outline btn-sm" data-edit="${esc(String(q.id))}">编辑</button> <button class="btn btn-danger btn-sm" data-delete="${esc(String(q.id))}">删</button></td>
+      <td data-label="章"><div class="td-val">${q.chapter}</div></td><td data-label="题型"><div class="td-val">${typeText}${extra}</div></td>
+      <td data-label="来源"><div class="td-val"><span class="tag" style="${srcStyle}">${sourceLabel(src)}</span></div></td>
+      <td data-label="题干"><div class="td-val"><div class="cell-stem" title="${esc(q.stem)}">${mhtml(q.stem)}</div></div></td>
+      <td data-label="答案"><div class="td-val"><b style="color:var(--primary)">${mhtml(q.answer)}</b></div></td>
+      <td data-label="知识点"><div class="td-val">${esc(kpName(q.kp))}</div></td><td data-label="难度"><div class="td-val"><span class="tag diff-${q.difficulty}">${diffText[q.difficulty]}</span></div></td>
+      <td data-label="操作"><div class="td-val td-actions"><button class="btn btn-outline btn-sm" data-edit="${esc(String(q.id))}">编辑</button> <button class="btn btn-danger btn-sm" data-delete="${esc(String(q.id))}">删</button></div></td>
     </tr>`;
     }).join(''):'<tr><td colspan="8" style="text-align:center;padding:30px;color:var(--muted)">没有符合条件的题目</td></tr>';
     $$('[data-edit]').forEach(b=>b.addEventListener('click',()=>openQuestionForm(b.dataset.edit)));
@@ -2236,6 +2280,7 @@ window.openPaperForAnswer = function(paper, answers, selfEval){
   };
   currentView='exam';
   $$('.nav-item').forEach(n=>n.classList.toggle('active',n.dataset.view==='exam'));
+  syncMobileNav('exam');
   $('#topbarTitle').textContent=VIEW_TITLES.exam;
   $('#sidebar').classList.remove('open');
   renderExam();
@@ -2513,7 +2558,23 @@ function renderSettings(){
  * ============================================================ */
 function initUI(){
   $$('.nav-item').forEach(n=>n.addEventListener('click',()=>navigate(n.dataset.view)));
+  $$('.mobile-tab').forEach(b=>b.addEventListener('click',()=>navigate(b.dataset.view)));
   $('#menuToggle').addEventListener('click',()=>$('#sidebar').classList.toggle('open'));
+  // 手机软键盘/动态视口：让弹窗与全屏草稿纸随可视区域收缩，避免按钮被软键盘遮挡
+  const syncViewport = () => {
+    const vv = window.visualViewport;
+    if(!vv) return;
+    const rootStyle = document.documentElement.style;
+    rootStyle.setProperty('--vv-height', vv.height + 'px');
+    rootStyle.setProperty('--vv-top', Math.max(0, vv.offsetTop) + 'px');
+    const keyboardOpen = (window.innerHeight - vv.height) > 120;
+    document.documentElement.classList.toggle('keyboard-open', keyboardOpen);
+  };
+  if(window.visualViewport){
+    window.visualViewport.addEventListener('resize', syncViewport);
+    window.visualViewport.addEventListener('scroll', syncViewport);
+    syncViewport();
+  }
   // 键盘快捷键：答题时 A/B/C/D
   document.addEventListener('keydown',e=>{
     if(currentView!=='quiz'||!quiz||quiz.finished)return;
@@ -2544,6 +2605,7 @@ function initUI(){
   });
   updateBadges();
   renderDashboard();
+  syncMobileNav('dashboard');
   // 刷新/重开页面后检测未完成草稿并提示恢复（轻延迟，避免阻塞首屏渲染）
   setTimeout(()=>{
     if(currentView!=='dashboard' || $('#modalRoot').innerHTML) return;

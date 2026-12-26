@@ -46,3 +46,20 @@
   .mi-key{padding:8px 11px;font-size:14px;min-width:40px}
   .mi-preview-body{font-size:15px}
 }
+/* 平板与 1024 横屏：公式键盘按钮满足 44px 触控区域 */
+@media (min-width:600px) and (max-width:1024px){
+  .mi-toggle{min-height:44px;min-width:44px}
+  .mi-key{min-width:44px;min-height:44px}
+  .mi-mode-switch button{min-height:44px;padding:8px 12px}
+  .mi-panel-close{min-width:44px;min-height:44px}
+}
+/* 手机（含矮屏横屏）：公式键盘按钮与输入控件满足 44px 触控区域 */
+@media (max-width:599px), (max-height:500px) and (orientation:landscape) and (max-width:900px){
+  .mi-bar{gap:6px}
+  .mi-toggle{min-height:44px;min-width:44px;padding:0 10px;font-size:13px}
+  .mi-panel{padding:10px}
+  .mi-key{min-width:44px;min-height:44px;padding:8px;font-size:14px}
+  .mi-mode-switch button{min-height:44px;padding:8px 12px}
+  .mi-panel-close{min-width:44px;min-height:44px}
+  .mi-preview-body{font-size:15px}
+}

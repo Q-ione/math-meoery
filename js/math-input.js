@@ -163,7 +163,13 @@
     handle.panel.hidden = !handle.open;
     handle.toggle.classList.toggle('expanded', handle.open);
     handle.toggle.setAttribute('aria-expanded', String(handle.open));
-    if (handle.open) updatePreview(handle);
+    if (handle.open) {
+      updatePreview(handle);
+      // 手机/小屏展开公式键盘后，把键盘滚动到可视区域内，避免输入框或提交按钮被挡
+      requestAnimationFrame(() => {
+        try { handle.panel.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch (e) {}
+      });
+    }
   }
 
   function attach(input, opts) {

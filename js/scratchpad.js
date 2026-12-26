@@ -419,7 +419,7 @@
   /* ---------- 面板拖动与缩放 ---------- */
   function bindHandle(handle, mode) {
     on(handle, 'pointerdown', e => {
-      if (window.matchMedia('(max-width: 768px)').matches) return; // 移动端全屏不拖动/缩放
+      if (window.matchMedia('(max-width: 599px), (max-height: 500px) and (orientation: landscape) and (max-width: 900px)').matches) return; // 手机全屏不拖动/缩放；平板保持可拖动/缩放
       if (e.target.closest('button')) return; // 头部按钮不触发拖动，保留点击
       e.preventDefault();
       handle.setPointerCapture(e.pointerId);

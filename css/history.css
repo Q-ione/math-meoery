@@ -34,3 +34,14 @@
   .hi-toolbar input{max-width:none;flex-basis:100%}
   .hi-row-actions{width:100%}
 }
+/* 响应式补充：覆盖本文件后加载的基础高度，保证平板/手机触控尺寸 */
+@media (min-width:600px) and (max-width:1024px){
+  .hi-toolbar select,.hi-toolbar input{height:44px;min-height:46px;font-size:16px}
+}
+@media (max-width:599px), (max-height:500px) and (orientation:landscape) and (max-width:900px){
+  .hi-toolbar select,.hi-toolbar input{height:auto;min-height:46px;width:100%;max-width:none;min-width:0;flex:0 0 auto;font-size:16px}
+  .hi-row{padding:12px}
+  .hi-row-main{flex:1 1 100%;min-width:0}
+  .hi-row-actions{width:100%}
+  .hi-row-actions .btn{flex:1 1 auto;min-height:44px}
+}
