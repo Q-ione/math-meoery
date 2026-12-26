@@ -10,6 +10,7 @@
   const BACKUP_KEY = 'zsbk_math_backup';
   const CORRUPT_BACKUP_KEY = 'zsbk_math_corrupt_backup';
   const QM = root.QuestionModel || (typeof require === 'function' ? require('./question-model.js') : null);
+  const SM = root.ScoreModel || (typeof require === 'function' ? require('./score-model.js') : null);
 
   function isPlainObject(v) {
     return v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -290,7 +291,7 @@
     const valid = records.filter(r => r.qid !== undefined && r.qid !== null && ids.has(idKey(r.qid)));
     const doneIds = new Set(valid.map(r => idKey(r.qid)));
     const done = Math.min(doneIds.size, total);
-    const right = valid.filter(r => r.correct === true).length;
+    const right = valid.filter(r => SM ? SM.isRecordFullCorrect(r) : r.correct === true).length;
     const attempts = valid.length;
     const acc = attempts ? clampPercent(right / attempts * 100) : 0;
     const wrong = isPlainObject(d.wrong) ? d.wrong : {};

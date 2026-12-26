@@ -186,6 +186,46 @@ function setupFull() {
   return { main, hist, draft, scratch, storage, history, scratchpad, adapters };
 }
 
+test('全量导出/导入保留过程分记录字段，旧备份缺少新字段不报错', async () => {
+  const env = setupFull();
+  env.main.records = [
+    { qid: 'q1', correct: false, earned: 7, maxScore: 10, selfEvaluated: true, ts: 101, mode: 'practice' },
+    { qid: 'q2', correct: true, ts: 102, mode: 'practice' } // 旧记录：无分数字段
+  ];
+  env.storage.setItem(KEYS.MAIN, JSON.stringify(env.main));
+  env.hist.attempts[0].results = { q2: { earned: 7, maxScore: 10, correct: false, selfEvaluated: true } };
+  env.hist.attempts[0].partial = 1;
+  await env.history.replaceAll(env.hist);
+
+  const payload = await DataBackup.createExport(env.adapters);
+  assert.equal(payload.data.records[0].earned, 7);
+  assert.equal(payload.data.records[0].maxScore, 10);
+  assert.equal(payload.data.records[0].selfEvaluated, true);
+  assert.equal(payload.history.attempts[0].partial, 1);
+  assert.equal(payload.history.attempts[0].results.q2.earned, 7);
+
+  await DataBackup.clearLearningData(env.adapters);
+  await DataBackup.importPayload(env.adapters, payload);
+  const restored = JSON.parse(env.storage.getItem(KEYS.MAIN));
+  assert.equal(restored.records[0].earned, 7);
+  assert.equal(restored.records[0].maxScore, 10);
+  assert.equal(restored.records[0].selfEvaluated, true);
+  assert.equal(restored.records[1].correct, true);
+  const histAfter = env.history.snapshot();
+  assert.equal(histAfter.attempts[0].results.q2.earned, 7);
+
+  // 旧备份没有新字段：导入不报错且保留旧记录
+  const oldPayload = clone(payload);
+  oldPayload.data.records = [{ qid: 'q1', correct: true, ts: 1, mode: 'practice' }];
+  oldPayload.history.attempts = [{ id: 'aOld', paperId: 'p1', score: 60, full: 150, right: 10, total: 26, submittedAt: 1, wrongQuestionIds: ['q1'] }];
+  await DataBackup.importPayload(env.adapters, oldPayload);
+  const afterOld = JSON.parse(env.storage.getItem(KEYS.MAIN));
+  assert.equal(afterOld.records.length, 1);
+  assert.equal(afterOld.records[0].correct, true);
+  assert.equal(afterOld.records[0].earned, undefined);
+  assert.equal(env.history.snapshot().attempts[0].id, 'aOld');
+});
+
 test('导出：带 schemaVersion，覆盖全部学习数据，排除 API Key 与 OCR 配置/Key 及迁移备份', async () => {
   const { storage, adapters } = setupFull();
   const payload = await DataBackup.createExport(adapters);

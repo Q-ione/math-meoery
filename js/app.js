@@ -122,6 +122,7 @@ const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>'
 /* 将含数学符号的文本按试卷风格排版（变量斜体、LaTeX 公式渲染），其余文本保持原样转义 */
 const mhtml = s => (window.MathText ? MathText.render(s) : esc(s));
 const now = () => Date.now();
+const SM = window.ScoreModel || null;
 function shuffle(arr){ const a=[...arr]; for(let i=a.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[a[i],a[j]]=[a[j],a[i]];} return a; }
 function fmtTime(ts){ const d=new Date(ts); return `${d.getMonth()+1}/${d.getDate()} ${d.getHours()}:${String(d.getMinutes()).padStart(2,'0')}`; }
 
@@ -187,7 +188,7 @@ function calcStats(){
   const records = (d.records || []).filter(r=>r && r.qid!==undefined && ids.has(String(r.qid)));
   const doneIds = new Set(records.map(r=>String(r.qid)));
   const done = Math.min(doneIds.size, total);
-  const right = records.filter(r=>r.correct===true).length;
+  const right = records.filter(r=>SM ? SM.isRecordFullCorrect(r) : r.correct===true).length;
   const attempts = records.length;
   const acc = attempts ? Math.min(100, Math.max(0, Math.round(right/attempts*100))) : 0;
   const wrongCount = Object.keys(d.wrong || {}).filter(k=>ids.has(String(k)) && d.wrong[k] && typeof d.wrong[k]==='object').length;
@@ -212,46 +213,90 @@ function calcWeak(){
   return arr.sort((a,b)=>b.score-a.score);
 }
 
-/* 记录一次作答：追加记录 + 小分区更新错题/掌握度，不重写题库与整个 records 数组 */
-async function recordAnswer(q, correct, mode='practice'){
+/* 记录一次作答：追加记录 + 小分区更新错题/掌握度，不重写题库与整个 records 数组
+ * result 可为布尔值（兼容旧调用）或 { earned, maxScore, selfEvaluated, correct }。
+ * 只有写入成功后才更新内存；失败时保留存储层待保存队列，由调用方保留界面状态并重试。 */
+async function recordAnswer(q, result, mode='practice', opts={}){
   const d = STORE.data;
   const ts = now();
-  const rec = {qid:q.id, correct, ts, mode};
+  const o = opts || {};
+  let maxScore, earned, correct, selfEvaluated;
+  if(typeof result==='boolean'){
+    maxScore = SM ? SM.resolveMaxScore(q, {mode, preferExamScore:!!o.preferExamScore})
+      : (Number(q.examScore)>0 && (mode==='exam'||o.preferExamScore) ? Number(q.examScore) : (Number(q.fullScore)>0 ? Number(q.fullScore) : (Number(q.examScore)>0 ? Number(q.examScore) : 10)));
+    correct = !!result;
+    earned = correct ? maxScore : 0;
+    selfEvaluated = false;
+  } else if(result && typeof result==='object'){
+    maxScore = Number(result.maxScore)>0 ? Number(result.maxScore)
+      : (SM ? SM.resolveMaxScore(q, {mode, preferExamScore:!!o.preferExamScore}) : 10);
+    earned = Number(result.earned);
+    if(!Number.isFinite(earned)) earned = 0;
+    earned = Math.max(0, Math.min(maxScore, earned));
+    correct = SM ? SM.isFullCorrect(earned, maxScore) : (earned===maxScore && maxScore>0);
+    selfEvaluated = result.selfEvaluated===true;
+  } else {
+    maxScore = SM ? SM.resolveMaxScore(q, {mode, preferExamScore:!!o.preferExamScore}) : 10;
+    earned = 0; correct = false; selfEvaluated = false;
+  }
+  const rec = SM ? SM.createRecord(q, {earned, maxScore, correct, selfEvaluated}, mode, ts)
+    : {qid:q.id, correct, earned, maxScore, selfEvaluated, ts, mode};
   const wrongUpdater = latest => {
+    if(SM) return SM.updateWrongMap(latest, q, rec);
     const w = latest && typeof latest === 'object' && !Array.isArray(latest) ? Object.assign({}, latest) : {};
-    if(!correct){
+    if(!rec.correct){
       const cur = w[q.id] && typeof w[q.id] === 'object' ? w[q.id] : {count:0, lastTs:0, chapter:q.chapter, kp:q.kp};
       w[q.id] = Object.assign({}, cur, {
         count: (Number(cur.count) || 0) + 1,
         lastTs: ts,
         chapter: q.chapter,
-        kp: q.kp
+        kp: q.kp,
+        lastEarned: rec.earned,
+        lastMaxScore: rec.maxScore,
+        lastSelfEvaluated: rec.selfEvaluated,
+        lastCorrect: false
       });
     } else if(w[q.id]){
-      delete w[q.id]; // 答对了就从错题本移除（重刷掌握）
+      delete w[q.id];
     }
     return w;
   };
   const masteryUpdater = latest => {
+    if(SM) return SM.updateMasteryMap(latest, q, rec);
     const m = latest && typeof latest === 'object' && !Array.isArray(latest) ? Object.assign({}, latest) : {};
     const cur = m[q.kp] && typeof m[q.kp] === 'object' ? m[q.kp] : {right:0, total:0};
     m[q.kp] = {
-      right: (Number(cur.right) || 0) + (correct ? 1 : 0),
+      right: (Number(cur.right) || 0) + (rec.correct ? 1 : 0),
       total: (Number(cur.total) || 0) + 1
     };
     return m;
   };
-  // 先更新内存，失败时保留待保存数据；成功后用存储层最新值覆盖（合并其他标签页写入）
-  d.records.push(rec);
-  d.wrong = wrongUpdater(d.wrong);
-  d.mastery = masteryUpdater(d.mastery);
-  updateBadges();
   try {
     const res = await STORE._storage.recordAnswer(rec, { wrong: wrongUpdater, mastery: masteryUpdater });
+    d.records.push(rec);
     if(res && res.values){
       if(res.values.wrong !== undefined) d.wrong = res.values.wrong;
       if(res.values.mastery !== undefined) d.mastery = res.values.mastery;
+    } else {
+      d.wrong = wrongUpdater(d.wrong);
+      d.mastery = masteryUpdater(d.mastery);
     }
+    updateBadges(); updateSaveStatus();
+    return true;
+  } catch(err) {
+    handleSaveError(err, '作答记录保存失败');
+    return false;
+  }
+}
+/* 写入失败后重试：冲刷待保存队列并重新加载内存数据，成功后才允许界面标记为已保存 */
+async function retryPendingAnswer(){
+  try {
+    const res = await STORE.flushPending();
+    if(!res || !res.ok){
+      handleSaveError((res && res.error) ? res.error : new Error('仍有未保存数据'), '作答记录保存失败');
+      return false;
+    }
+    await STORE.reload();
     updateBadges(); updateSaveStatus();
     return true;
   } catch(err) {
@@ -357,10 +402,26 @@ function s_done(qid){ return STORE.data.records.some(r=>r && r.qid===qid); }
 /* ============================================================
  * 通用答题引擎
  * ============================================================ */
-let quiz = null; // {queue, idx, answers, mode, correctCount, finished}
+let quiz = null; // {queue, idx, answers, revealed, selfScores, results, pendingResult, pendingScore, busy, mode, title}
+function scoreValues(maxScore){
+  const m = Number(maxScore);
+  const top = Number.isFinite(m) ? Math.floor(m) : 0;
+  if(top < 0) return [0];
+  return Array.from({length: top + 1}, (_, i) => i);
+}
+function scoreButtonsHtml(qid, maxScore, selected, disabled){
+  return scoreValues(maxScore).map(s =>
+    `<button type="button" class="btn btn-sm ${selected===s?'btn-primary':'btn-outline'}" data-score="${esc(String(qid))}" data-v="${s}" ${disabled?'disabled':''} style="min-width:36px">${s}</button>`
+  ).join('');
+}
 function startQuiz(questions, mode, title){
   if(!questions.length){ toast('没有符合条件的题目','error'); return; }
-  quiz = {queue:questions, idx:0, answers:{}, submitted:{}, mode, title, correctCount:0, finished:false};
+  quiz = {
+    queue:questions, idx:0, answers:{}, revealed:{}, selfScores:{},
+    results:{}, pendingResult:{}, pendingScore:{}, busy:{},
+    gate: SM && SM.createAnswerGate ? SM.createAnswerGate() : null,
+    mode, title, finished:false
+  };
   currentView='quiz';
   $('#topbarTitle').textContent = title;
   renderQuiz();
@@ -372,10 +433,26 @@ function renderQuiz(){
   const isFill = q.type==='fill';
   const isSolve = q.type==='solve';
   const ans = quiz.answers[q.id];
-  const answered = quiz.submitted[q.id]===true;
+  const result = quiz.results[q.id] || (quiz.gate ? quiz.gate.getResult(q.id) : null);
+  const pending = quiz.pendingResult[q.id] || (quiz.gate ? quiz.gate.getPending(q.id) : null);
+  const busy = quiz.gate ? quiz.gate.isBusy(q.id) : !!quiz.busy[q.id];
+  const answered = !!result;
+  const revealed = isSolve && !!quiz.revealed[q.id];
+  const maxScore = SM ? SM.resolveMaxScore(q, {mode:quiz.mode, preferExamScore:false})
+    : (Number(q.fullScore)>0 ? Number(q.fullScore) : (Number(q.examScore)>0 ? Number(q.examScore) : 10));
+  const doneResults = quiz.queue.map(x=>quiz.results[x.id]).filter(Boolean);
+  const sum = SM ? SM.summarizeResults(doneResults) : {score:0,maxScore:0,fullCount:0,partialCount:0};
   let optsHtml='';
   if(isSolve){
-    optsHtml = `<div style="background:var(--bg);border-radius:10px;padding:16px;color:var(--muted);font-size:14px;line-height:1.8">这是一道解答/证明题。请先在草稿纸上独立完成，然后点击下方「查看参考答案」自行对照。</div>`;
+    if(!revealed){
+      optsHtml = `<div class="field"><label>我的解答（可选，可全部写在草稿纸上）</label>
+        <textarea class="essay-input" id="essayAns" placeholder="在此写下你的解答过程（允许留空）">${esc(ans||'')}</textarea></div>
+        <div class="btn-row" style="margin-top:4px"><button type="button" class="btn btn-outline btn-sm" id="openScratch">打开草稿纸</button></div>`;
+    } else {
+      optsHtml = `<div class="field"><label>我的解答</label>
+        <textarea class="essay-input" id="essayAns" disabled placeholder="未填写我的解答（可全部写在草稿纸上）">${esc(ans||'')}</textarea></div>
+        <div class="btn-row" style="margin-top:4px"><button type="button" class="btn btn-outline btn-sm" id="openScratch">打开草稿纸</button></div>`;
+    }
   } else if(!isFill){
     optsHtml = q.options.map((o,i)=>{
       const key='ABCD'[i];
@@ -387,80 +464,200 @@ function renderQuiz(){
       return `<div class="${cls}" data-key="${key}"><span class="key">${key}</span><span>${mhtml(o)}</span></div>`;
     }).join('');
   } else {
-    optsHtml = `<input type="text" class="fill-input" id="fillAns" placeholder="请输入你的答案" value="${answered?esc(ans):''}" ${answered?'disabled':''}>`;
+    optsHtml = `<input type="text" class="fill-input" id="fillAns" placeholder="请输入你的答案" value="${esc(ans||'')}" ${(answered||pending)?'disabled':''}>`;
   }
   let feedbackHtml='';
-  if(answered){
-    if(isSolve){
-      feedbackHtml = `<div class="feedback right">
-        <div class="fb-title">📖 参考答案（解答/证明题需自行对照）</div>
-        <div class="fb-ans"><span class="fb-label">答案：</span>${mhtml(q.answer)}</div>
-        <div><span class="fb-label">详解：</span>${mhtml(q.analysis||'暂无解析')}</div>
-        <div style="margin-top:10px;font-size:13px;color:var(--muted)">对照后请在下方自评，计入正确率：</div>
-        <div class="btn-row" style="margin-top:8px"><button class="btn btn-success btn-sm" id="selfRight">✓ 我做对了</button><button class="btn btn-danger btn-sm" id="selfWrong">✕ 我做错了</button></div>
-        <div style="margin-top:6px"><span class="tag ch">${esc(chName(q.chapter))}</span><span class="tag kp">${esc(kpName(q.kp))}</span></div>
-      </div>`;
-    } else {
-      const fillRes = isFill ? checkFillAnswer(ans, q.answer) : { correct:false, formatDiff:false };
-      const right = ans===q.answer || (isFill && fillRes.correct);
-      feedbackHtml = `<div class="feedback ${right?'right':'wrong'}">
-        <div class="fb-title">${right?'✓ 回答正确':'✕ 回答错误'}</div>
-        ${isFill && right && fillRes.formatDiff ? `<div class="fb-hint">💡 你的写法与标准答案格式不同，但已识别为等价表达式，按正确计分。</div>` : ''}
-        <div class="fb-ans"><span class="fb-label">正确答案：</span>${mhtml(q.answer)}${!isFill && q.options && q.options['ABCD'.indexOf(q.answer)] ? ' · '+mhtml(q.options['ABCD'.indexOf(q.answer)]) : ''}</div>
-        <div><span class="fb-label">解析：</span>${mhtml(q.analysis||'暂无解析')}</div>
-        <div style="margin-top:6px"><span class="tag ch">${esc(chName(q.chapter))}</span><span class="tag kp">${esc(kpName(q.kp))}</span></div>
-      </div>`;
-    }
+  if(isSolve && revealed){
+    const selectedRaw = result ? result.earned : (pending ? pending.earned : quiz.selfScores[q.id]);
+    const selected = selectedRaw===undefined || selectedRaw===null ? null : Number(selectedRaw);
+    const locked = !!result || !!pending || busy;
+    feedbackHtml = `<div class="feedback right">
+      <div class="fb-title">📖 参考答案与解析</div>
+      <div class="fb-ans"><span class="fb-label">答案：</span>${mhtml(q.answer)}</div>
+      <div><span class="fb-label">详细解析：</span>${mhtml(q.analysis||'暂无解析')}</div>
+      ${q.rubric ? `<div style="margin-top:8px"><span class="fb-label">评分要点：</span><div style="white-space:pre-wrap">${mhtml(q.rubric)}</div></div>` : ''}
+      <div style="margin-top:10px;font-weight:700">本题满分 ${maxScore} 分</div>
+      ${result ? `<div style="margin-top:6px;color:var(--success);font-weight:700">已评 ${result.earned}/${result.maxScore} 分${result.correct?'（完全正确）':'（未完全正确）'}</div>`
+        : pending ? `<div style="margin-top:6px;color:var(--danger);font-weight:700">已选 ${pending.earned}/${pending.maxScore} 分，保存失败，请点击重试</div>`
+        : `<div style="margin-top:6px;font-size:13px;color:var(--muted)">请选择得分（0~${maxScore} 分，按步骤给分）：</div>`}
+      <div class="self-score-group" style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px">${scoreButtonsHtml(q.id, maxScore, selected, locked)}</div>
+      <div style="margin-top:6px"><span class="tag ch">${esc(chName(q.chapter))}</span><span class="tag kp">${esc(kpName(q.kp))}</span></div>
+    </div>`;
+  } else if(!isSolve && answered){
+    const fillRes = isFill ? checkFillAnswer(ans, q.answer) : { correct:false, formatDiff:false };
+    const right = result.correct;
+    feedbackHtml = `<div class="feedback ${right?'right':'wrong'}">
+      <div class="fb-title">${right?'✓ 回答正确':'✕ 回答错误'}</div>
+      ${isFill && right && fillRes.formatDiff ? `<div class="fb-hint">💡 你的写法与标准答案格式不同，但已识别为等价表达式，按正确计分。</div>` : ''}
+      <div class="fb-ans"><span class="fb-label">正确答案：</span>${mhtml(q.answer)}${!isFill && q.options && q.options['ABCD'.indexOf(q.answer)] ? ' · '+mhtml(q.options['ABCD'.indexOf(q.answer)]) : ''}</div>
+      <div><span class="fb-label">解析：</span>${mhtml(q.analysis||'暂无解析')}</div>
+      <div style="margin-top:6px;font-weight:700">本题得分 ${result.earned}/${result.maxScore} 分</div>
+      <div style="margin-top:6px"><span class="tag ch">${esc(chName(q.chapter))}</span><span class="tag kp">${esc(kpName(q.kp))}</span></div>
+    </div>`;
+  }
+  let actions = '';
+  if(quiz.idx>0) actions += `<button class="btn btn-outline" id="prevQ">← 上一题</button>`;
+  if(isSolve){
+    if(!revealed) actions += `<button class="btn btn-primary" id="submitAns" ${busy?'disabled':''}>提交并查看答案</button>`;
+    else if(answered) actions += `<button class="btn btn-primary" id="nextQ">${quiz.idx===total-1?'查看结果':'下一题 →'}</button>`;
+    else if(pending) actions += `<button class="btn btn-primary" id="retryRecord" ${busy?'disabled':''}>重试保存</button>`;
+  } else if(!answered && !pending){
+    actions += `<button class="btn btn-primary" id="submitAns" ${busy?'disabled':''}>提交答案</button>`;
+  } else if(pending){
+    actions += `<button class="btn btn-primary" id="retryRecord" ${busy?'disabled':''}>重试保存</button>`;
+  } else if(answered){
+    actions += `<button class="btn btn-primary" id="nextQ">${quiz.idx===total-1?'查看结果':'下一题 →'}</button>`;
   }
   $('#viewWrap').innerHTML = `<div class="quiz-shell">
     <div class="quiz-head">
       <div class="quiz-progress"><span class="q-counter">${quiz.idx+1} / ${total}</span><div class="progress-bar"><div class="progress-fill" style="width:${pct}%"></div></div></div>
       <button class="btn btn-outline btn-sm" id="quitQuiz">退出</button>
     </div>
+    <div style="font-size:12.5px;color:var(--muted);margin:-4px 0 10px">当前得分 <b style="color:var(--primary)">${sum.score}/${sum.maxScore}</b> · 完全正确 <b>${sum.fullCount}</b> · 部分得分 <b>${sum.partialCount}</b></div>
     ${feedbackHtml}
     <div class="q-card">
       <span class="q-type-tag ${isFill?'fill':''}">${isSolve?'解答题':isFill?'填空题':'选择题'} · ${diffText[q.difficulty]||'中等'}</span>
       <div class="q-stem">${mhtml(q.stem)}</div>
       <div class="q-options">${optsHtml}</div>
-      <div class="q-actions">
-        ${!answered ? `<button class="btn btn-primary" id="submitAns">${isSolve?'查看参考答案':'提交答案'}</button>` : (isSolve ? '' : `<button class="btn btn-primary" id="nextQ">${quiz.idx===total-1?'查看结果':'下一题 →'}</button>`)}
-      </div>
+      <div class="q-actions" style="display:flex;gap:8px;flex-wrap:wrap">${actions}</div>
     </div>
   </div>`;
 
   $('#quitQuiz').addEventListener('click', ()=>navigate(currentView==='quiz'?'dashboard':currentView));
-  if(!isFill){
+  if($('#prevQ')) $('#prevQ').addEventListener('click', ()=>{ if(quiz.idx>0){ quiz.idx--; renderQuiz(); } });
+  if($('#openScratch')) $('#openScratch').addEventListener('click', ()=>{ if(window.Scratchpad) window.Scratchpad.toggle(true); });
+  if(!isSolve && !isFill){
     $$('.q-option').forEach(o=>o.addEventListener('click',()=>{
-      if(answered) return;
+      if(answered || pending || busy) return;
       quiz.answers[q.id]=o.dataset.key;
       renderQuiz();
     }));
-  } else if(!answered){
+  } else if(isFill && !answered && !pending){
     $('#fillAns').addEventListener('input', e=>{ quiz.answers[q.id]=e.target.value; });
-    // 填空题插入公式输入工具栏（处于答题卡内，展开在输入框下方，不遮挡题目；已作答后不挂载）
     if(window.MathInput) window.MathInput.attach($('#fillAns'));
+  } else if(isSolve && !revealed){
+    if($('#essayAns')){
+      $('#essayAns').addEventListener('input', e=>{ quiz.answers[q.id]=e.target.value; });
+      if(window.MathInput) window.MathInput.attach($('#essayAns'));
+    }
   }
-  if(!answered){
-    $('#submitAns').addEventListener('click', async ()=>{
-      if(isSolve){ quiz.submitted[q.id]=true; renderQuiz(); return; }
-      if(quiz.answers[q.id]===undefined || quiz.answers[q.id]===''){ toast('请先作答','error'); return; }
-      quiz.submitted[q.id]=true;
-      const right = quiz.answers[q.id]===q.answer || (isFill && checkFillAnswer(quiz.answers[q.id], q.answer).correct);
-      if(right) quiz.correctCount++;
-      await recordAnswer(q, right, quiz.mode);
+  if($('#submitAns')) $('#submitAns').addEventListener('click', async ()=>{
+    if((quiz.gate && quiz.gate.isBusy(q.id)) || quiz.busy[q.id]) return;
+    if(isSolve){
+      quiz.revealed[q.id]=true;
       renderQuiz();
-      // 答对且开启「自动下一题」时自动前进
-      if(right && STORE.data.settings.autoNext){
-        const cur = quiz;
-        setTimeout(()=>{ if(currentView==='quiz' && quiz===cur && cur.submitted[q.id]) goNext(); }, 1200);
+      return;
+    }
+    if(quiz.answers[q.id]===undefined || quiz.answers[q.id]===''){ toast('请先作答','error'); return; }
+    const userAns = quiz.answers[q.id];
+    const right = userAns===q.answer || (isFill && checkFillAnswer(userAns, q.answer).correct);
+    const result = SM ? SM.buildResult(q, userAns, null, {mode:quiz.mode})
+      : {correct:right, earned:right?maxScore:0, maxScore, selfEvaluated:false};
+    if(quiz.gate){
+      const gr = await quiz.gate.record(q.id, result, ()=>recordAnswer(q, result, quiz.mode, {preferExamScore:false}));
+      if(gr.status==='recorded'){
+        quiz.results[q.id]=gr.payload;
+        renderQuiz();
+        if(result.correct && STORE.data.settings.autoNext){
+          const cur = quiz;
+          setTimeout(()=>{
+            if(currentView==='quiz' && quiz===cur && cur.results[q.id] && cur.queue[cur.idx] && cur.queue[cur.idx].id===q.id) goNext();
+          }, 1200);
+        }
+      } else if(gr.status==='failed'){
+        quiz.pendingResult[q.id]=gr.payload;
+        renderQuiz();
       }
-    });
-  } else if(isSolve){
-    $('#selfRight').addEventListener('click', async ()=>{ quiz.correctCount++; await recordAnswer(q, true, quiz.mode); goNext(); });
-    $('#selfWrong').addEventListener('click', async ()=>{ await recordAnswer(q, false, quiz.mode); goNext(); });
-  } else {
-    $('#nextQ').addEventListener('click', goNext);
-  }
+      return;
+    }
+    quiz.busy[q.id]=true;
+    const ok = await recordAnswer(q, result, quiz.mode, {preferExamScore:false});
+    quiz.busy[q.id]=false;
+    if(ok){
+      quiz.results[q.id]=result;
+      renderQuiz();
+      // 完全正确且开启「自动下一题」时自动前进；若期间已切换题目则不抢跳
+      if(result.correct && STORE.data.settings.autoNext){
+        const cur = quiz;
+        setTimeout(()=>{
+          if(currentView==='quiz' && quiz===cur && cur.results[q.id] && cur.queue[cur.idx] && cur.queue[cur.idx].id===q.id) goNext();
+        }, 1200);
+      }
+    } else {
+      quiz.pendingResult[q.id]=result;
+      renderQuiz();
+    }
+  });
+  $$('[data-score]').forEach(b=>b.addEventListener('click', async ()=>{
+    if(String(b.dataset.score)!==String(q.id)) return;
+    if(quiz.results[q.id] || quiz.pendingResult[q.id] || (quiz.gate && quiz.gate.isBusy(q.id)) || quiz.busy[q.id]) return;
+    const score = Number(b.dataset.v);
+    if(!SM || !SM.isValidSelfScore(score, maxScore)){
+      toast('自评分必须是 0 到 '+maxScore+' 之间的整数','error'); return;
+    }
+    const result = SM.buildResult(q, quiz.answers[q.id], score, {mode:quiz.mode, preferExamScore:false});
+    if(!result.selfEvaluated){ toast('自评分无效','error'); return; }
+    quiz.selfScores[q.id]=score;
+    if(quiz.gate){
+      const gr = await quiz.gate.record(q.id, result, ()=>recordAnswer(q, result, quiz.mode, {preferExamScore:false}));
+      if(gr.status==='recorded'){
+        quiz.results[q.id]=gr.payload;
+        delete quiz.pendingResult[q.id];
+        delete quiz.pendingScore[q.id];
+        renderQuiz();
+      } else if(gr.status==='failed'){
+        quiz.pendingResult[q.id]=gr.payload;
+        quiz.pendingScore[q.id]=score;
+        renderQuiz();
+      }
+      return;
+    }
+    quiz.busy[q.id]=true;
+    const ok = await recordAnswer(q, result, quiz.mode, {preferExamScore:false});
+    quiz.busy[q.id]=false;
+    if(ok){
+      quiz.results[q.id]=result;
+      delete quiz.pendingResult[q.id];
+      delete quiz.pendingScore[q.id];
+      renderQuiz();
+    } else {
+      quiz.pendingResult[q.id]=result;
+      quiz.pendingScore[q.id]=score;
+      renderQuiz();
+    }
+  }));
+  if($('#retryRecord')) $('#retryRecord').addEventListener('click', async ()=>{
+    const pendingRes = quiz.pendingResult[q.id] || (quiz.gate ? quiz.gate.getPending(q.id) : null);
+    if((quiz.gate && quiz.gate.isBusy(q.id)) || quiz.busy[q.id] || !pendingRes) return;
+    if(quiz.gate){
+      const gr = await quiz.gate.retry(q.id, ()=>retryPendingAnswer());
+      if(gr.status==='recorded'){
+        const res = gr.payload;
+        quiz.results[q.id]=res;
+        delete quiz.pendingResult[q.id];
+        delete quiz.pendingScore[q.id];
+        if(res.selfEvaluated) quiz.selfScores[q.id]=res.earned;
+        renderQuiz();
+      } else {
+        renderQuiz();
+      }
+      return;
+    }
+    quiz.busy[q.id]=true;
+    const ok = await retryPendingAnswer();
+    quiz.busy[q.id]=false;
+    if(ok){
+      const res = pendingRes;
+      quiz.results[q.id]=res;
+      delete quiz.pendingResult[q.id];
+      delete quiz.pendingScore[q.id];
+      if(res.selfEvaluated) quiz.selfScores[q.id]=res.earned;
+      renderQuiz();
+    } else {
+      renderQuiz();
+    }
+  });
+  if($('#nextQ')) $('#nextQ').addEventListener('click', goNext);
 }
 function goNext(){
   if(quiz.idx===quiz.queue.length-1) showQuizResult();
@@ -476,17 +673,25 @@ function checkFillAnswer(user, expected){
   if(window.AnswerCheck) return window.AnswerCheck.check(user, expected);
   return { correct: !!user && normalize(user)===normalize(expected), formatDiff: false };
 }
-// 自评得分换算：兼容旧版布尔自评（true=满分/false=0分）与新版数字分值（0~满分）
+// 自评得分换算：兼容旧版布尔自评（true=满分/false=0分）与新版整数分值（0~满分）；满分来源由 ScoreModel 决定
 function selfEvalScore(q, val){
   if(val===undefined || val===null || val==='') return null;
-  if(val===true) return q.examScore||0;
+  if(SM){
+    const maxScore = SM.resolveMaxScore(q, {mode:'exam', preferExamScore:true});
+    const norm = SM.normalizeSelfEval(val, maxScore);
+    return norm.valid ? norm.score : null;
+  }
+  const maxScore = Number(q.examScore)>0 ? Number(q.examScore) : (Number(q.fullScore)>0 ? Number(q.fullScore) : 10);
+  if(val===true) return maxScore;
   if(val===false) return 0;
   const n=Number(val);
-  if(Number.isNaN(n)) return null;
-  return Math.max(0, Math.min(q.examScore||10, Math.round(n)));
+  return Number.isInteger(n) && n>=0 && n<=maxScore ? n : null;
 }
 // 试卷判分纯函数：供交卷判分与错题重做复用，保持判分口径一致
 function judgeExamQuestion(q, ans, selfEval){
+  if(SM){
+    return SM.buildResult(q, ans, selfEval, {mode:'exam', preferExamScore:true}).correct;
+  }
   if(q.autoJudge) return ans===q.answer||(q.type==='fill'&&ans&&checkFillAnswer(ans, q.answer).correct);
   const sc=selfEvalScore(q, selfEval);
   return sc!==null && sc>=(q.examScore||0) && sc>0; // 主观题需自评满分才算“正确”
@@ -494,11 +699,20 @@ function judgeExamQuestion(q, ans, selfEval){
 window.judgeExamQuestion = judgeExamQuestion;
 
 function showQuizResult(){
-  const total=quiz.queue.length, c=quiz.correctCount, rate=Math.round(c/total*100);
+  const results = quiz.queue.map(q=>quiz.results[q.id]).filter(Boolean);
+  const sum = SM ? SM.summarizeResults(results)
+    : {score:results.filter(r=>r.correct).length, maxScore:quiz.queue.length, fullCount:results.filter(r=>r.correct).length, partialCount:0, zeroCount:results.filter(r=>!r.correct).length, total:quiz.queue.length, rate:0};
+  const rate = sum.rate;
   $('#viewWrap').innerHTML = `<div class="quiz-shell"><div class="card result-card">
-    <div class="result-score">${rate}<small>分</small></div>
+    <div class="result-score">${sum.score}<small>/ ${sum.maxScore} 分</small></div>
     <div class="result-msg">${rate>=90?'太棒了，接近满分！':rate>=70?'不错，继续保持！':rate>=60?'及格啦，继续加油！':'别灰心，错题重刷巩固一下！'}</div>
-    <div class="result-detail"><div>答对 <b style="color:var(--success)">${c}</b></div><div>答错 <b style="color:var(--danger)">${total-c}</b></div><div>共 <b>${total}</b> 题</div></div>
+    <div class="result-detail" style="flex-wrap:wrap;gap:16px 26px">
+      <div>总得分 <b style="color:var(--primary)">${sum.score}/${sum.maxScore}</b></div>
+      <div>完全正确 <b style="color:var(--success)">${sum.fullCount}</b></div>
+      <div>部分得分 <b style="color:var(--accent)">${sum.partialCount}</b></div>
+      <div>未得分 <b style="color:var(--danger)">${sum.zeroCount}</b></div>
+      <div>共 <b>${sum.total}</b> 题</div>
+    </div>
     <div class="btn-row" style="justify-content:center;margin-top:26px">
       <button class="btn btn-primary" id="againSame">再刷一组</button>
       <button class="btn btn-ghost" id="goWeak">错题重刷</button>
@@ -521,7 +735,7 @@ function renderPracticeSetup(){
       <select id="pChapter"><option value="all">全部章节</option>${CHAPTERS.map(c=>`<option value="${c.id}">第${c.id}章 ${c.name}（${d.questions.filter(q=>q.chapter===c.id).length}题）</option>`).join('')}</select>
     </div>
     <div class="field"><label>题型</label>
-      <div class="radio-group" id="pType"><div class="radio-pill checked" data-v="all">全部</div><div class="radio-pill" data-v="choice">选择题</div><div class="radio-pill" data-v="fill">填空题</div></div>
+      <div class="radio-group" id="pType"><div class="radio-pill checked" data-v="all">全部</div><div class="radio-pill" data-v="choice">选择题</div><div class="radio-pill" data-v="fill">填空题</div><div class="radio-pill" data-v="solve">解答题</div></div>
     </div>
     <div class="field"><label>出题顺序</label>
       <div class="radio-group" id="pOrder"><div class="radio-pill checked" data-v="random">随机</div><div class="radio-pill" data-v="seq">顺序</div></div>
@@ -582,7 +796,7 @@ function renderWrong(){
   const d=STORE.data;
   const ids=Object.keys(d.wrong);
   let list=ids.map(id=>getQuestion(id)).filter(Boolean);
-  $('#viewWrap').innerHTML = `<div class="page-head"><h2>错题本</h2><p>共 ${list.length} 道错题，答对后自动移出</p></div>
+  $('#viewWrap').innerHTML = `<div class="page-head"><h2>错题本</h2><p>共 ${list.length} 道错题，拿到满分（完全正确）后自动移出；部分得分会保留并显示具体分数</p></div>
   <div class="filter-bar">
     <select id="wChapter"><option value="all">全部章节</option>${CHAPTERS.map(c=>`<option value="${c.id}">第${c.id}章</option>`).join('')}</select>
     <div class="spacer"></div>
@@ -597,7 +811,7 @@ function renderWrong(){
     el.innerHTML=`<div class="list">${l.map((q,i)=>`<div class="list-item">
       <div class="li-num">${i+1}</div>
       <div class="li-body"><div class="li-title">${mhtml(q.stem)}</div>
-        <div class="li-sub"><span class="tag ch">${esc(chName(q.chapter))}</span><span class="tag kp">${esc(kpName(q.kp))}</span>错 ${d.wrong[q.id].count} 次 · ${fmtTime(d.wrong[q.id].lastTs)}</div></div>
+        <div class="li-sub"><span class="tag ch">${esc(chName(q.chapter))}</span><span class="tag kp">${esc(kpName(q.kp))}</span>错 ${d.wrong[q.id].count} 次 · ${fmtTime(d.wrong[q.id].lastTs)}${d.wrong[q.id].lastMaxScore!==undefined ? ` · 上次得分 <b>${d.wrong[q.id].lastEarned}/${d.wrong[q.id].lastMaxScore}</b>${d.wrong[q.id].lastCorrect===false ? '（未完全正确）' : ''}` : ''}</div></div>
       <button class="btn btn-outline btn-sm" data-redo="${q.id}">重做</button>
       <button class="btn btn-danger btn-sm" data-del="${q.id}">移除</button>
     </div>`).join('')}</div>`;
@@ -1196,6 +1410,9 @@ function renderExam(){
 }
 function renderExamQ(item,i){
   const ans=exam.answers[item.id];
+  const maxScore = SM ? SM.resolveMaxScore(item, {mode:'exam', preferExamScore:true})
+    : (Number(item.examScore)>0 ? Number(item.examScore) : (Number(item.fullScore)>0 ? Number(item.fullScore) : 10));
+  const curScore = selfEvalScore(item, exam.selfEval[item.id]);
   let body='';
   if(item.type==='choice'){
     body=`<div class="q-options">${item.options.map((o,j)=>`<div class="q-option ${ans==='ABCD'[j]?'selected':''}" data-q="${item.id}" data-key="${'ABCD'[j]}"><span class="key">${'ABCD'[j]}</span><span>${mhtml(o)}</span></div>`).join('')}</div>`;
@@ -1203,22 +1420,20 @@ function renderExamQ(item,i){
     body=`<input type="text" class="fill-input" data-fill="${item.id}" placeholder="输入答案" value="${ans?esc(ans):''}">`;
   }else{
     body=`<textarea class="essay-input" data-essay="${item.id}" placeholder="在此书写你的解题过程（自评参考，不计入自动判分）">${ans?esc(ans):''}</textarea>
-      <button class="btn btn-outline btn-sm" data-reveal="${item.id}">${exam.revealed[item.id]?'收起参考答案':'查看参考答案'}</button>
+      <div class="btn-row" style="margin-bottom:6px"><button type="button" class="btn btn-outline btn-sm" data-reveal="${item.id}">${exam.revealed[item.id]?'收起参考答案':'查看参考答案'}</button><button type="button" class="btn btn-outline btn-sm" data-scratch-open>打开草稿纸</button></div>
       ${exam.revealed[item.id]?`<div class="ref-answer">
         <div><b>参考答案：</b>${mhtml(item.answer)}</div>
-        <div style="margin-top:6px;color:var(--muted)"><b>解析：</b>${mhtml(item.analysis||'暂无解析')}</div>
-        <div class="self-eval" style="margin-top:10px">
-          <div style="font-size:12px;color:var(--muted);margin-bottom:6px">自评得分（0~${item.examScore} 分，按步骤给分）：${exam.selfEval[item.id]!==undefined?'<b style="color:var(--primary)">已评 '+Math.max(0,Math.min(item.examScore, selfEvalScore(item, exam.selfEval[item.id]) ?? 0))+' 分</b>':'<span style="color:var(--danger)">未评</span>'}</div>
+        <div style="margin-top:6px;color:var(--muted)"><b>详细解析：</b>${mhtml(item.analysis||'暂无解析')}</div>
+        ${item.rubric?`<div style="margin-top:6px"><b>评分要点：</b><div style="white-space:pre-wrap">${mhtml(item.rubric)}</div></div>`:''}
+        <div class="self-eval" style="margin-top:10px;display:block">
+          <div style="font-size:12px;color:var(--muted);margin-bottom:6px">自评得分（0~${maxScore} 分，按步骤给分）：${exam.selfEval[item.id]!==undefined&&curScore!==null?'<b style="color:var(--primary)">已评 '+curScore+'/'+maxScore+' 分</b>':'<span style="color:var(--danger)">未评</span>'}</div>
           <div class="self-score-group" style="display:flex;flex-wrap:wrap;gap:6px">
-            ${Array.from({length:item.examScore+1},(_,s)=>{
-              const cur=selfEvalScore(item, exam.selfEval[item.id]);
-              return `<button type="button" class="btn btn-sm ${cur===s?'btn-primary':'btn-outline'}" data-eval="${item.id}" data-v="${s}" style="min-width:36px">${s}</button>`;
-            }).join('')}
+            ${scoreValues(maxScore).map(s=>`<button type="button" class="btn btn-sm ${curScore===s?'btn-primary':'btn-outline'}" data-eval="${item.id}" data-v="${s}" style="min-width:36px">${s}</button>`).join('')}
           </div>
         </div>
       </div>`:''}`;
   }
-  return `<div class="exam-q" data-eq="${i}"><div class="eq-num">第 ${i+1} 题 <span style="float:right;color:var(--primary);font-weight:700">${item.examScore} 分</span></div><div class="eq-stem">${mhtml(item.stem)}</div>${body}</div>`;
+  return `<div class="exam-q" data-eq="${i}"><div class="eq-num">第 ${i+1} 题 <span style="float:right;color:var(--primary);font-weight:700">${maxScore} 分</span></div><div class="eq-stem">${mhtml(item.stem)}</div>${body}</div>`;
 }
 function bindExamEvents(){
   $$('.q-option').forEach(o=>o.addEventListener('click',()=>{
@@ -1232,7 +1447,11 @@ function bindExamEvents(){
     inp.addEventListener('input',e=>{ exam.answers[inp.dataset.fill]=e.target.value; markExamQuestion(inp); scheduleDraftSave(); });
     if(window.MathInput) window.MathInput.attach(inp); // 组卷填空题公式工具栏
   });
-  $$('[data-essay]').forEach(inp=>inp.addEventListener('input',e=>{ exam.answers[inp.dataset.essay]=e.target.value; markExamQuestion(inp); scheduleDraftSave(); }));
+  $$('[data-essay]').forEach(inp=>{
+    inp.addEventListener('input',e=>{ exam.answers[inp.dataset.essay]=e.target.value; markExamQuestion(inp); scheduleDraftSave(); });
+    if(window.MathInput) window.MathInput.attach(inp); // 解答题多行输入公式工具栏（保留换行与草稿保存）
+  });
+  $$('[data-scratch-open]').forEach(b=>b.addEventListener('click',()=>{ if(window.Scratchpad) window.Scratchpad.toggle(true); }));
   $$('[data-reveal]').forEach(b=>b.addEventListener('click',()=>{
     exam.revealed[b.dataset.reveal]=!exam.revealed[b.dataset.reveal]; markExamQuestion(b); scheduleDraftSave(); renderExam();
   }));
@@ -1257,7 +1476,6 @@ async function submitExam(){
   exam._submitting=true;
   const submitBtn = $('#eSubmit');
   if(submitBtn) submitBtn.disabled = true;
-  exam.submitted=true;
   // 交卷：停止草稿计时器；等待记录、成绩摘要与正式 Attempt 都写入成功后再清理草稿
   if(draftTimer){ clearTimeout(draftTimer); draftTimer=null; }
   const clearExamDraft=()=>{
@@ -1269,25 +1487,55 @@ async function submitExam(){
   const secStat={};
   const rows=exam.questions.map((q,i)=>{
     const ans=exam.answers[q.id];
-    const ok=judgeExamQuestion(q, ans, exam.selfEval[q.id]);
-    // 客观题答对得满分；主观题按自评选择的分数计分（旧布尔自评返回满分或0分）
-    const earned=q.autoJudge ? (ok?q.examScore:0) : (selfEvalScore(q, exam.selfEval[q.id]) ?? 0);
+    const result = SM ? SM.buildResult(q, ans, exam.selfEval[q.id], {mode:'exam', preferExamScore:true})
+      : (()=>{
+          const maxScore = Number(q.examScore)>0 ? Number(q.examScore) : (Number(q.fullScore)>0 ? Number(q.fullScore) : 10);
+          if(q.autoJudge){ const ok=judgeExamQuestion(q, ans, exam.selfEval[q.id]); return {correct:ok, earned:ok?maxScore:0, maxScore, selfEvaluated:false}; }
+          const sc=selfEvalScore(q, exam.selfEval[q.id]);
+          const earned=sc===null?0:sc;
+          return {correct:sc!==null && earned===maxScore && maxScore>0, earned, maxScore, selfEvaluated:sc!==null};
+        })();
+    const ok=result.correct, earned=result.earned, maxScore=result.maxScore;
     score+=earned; if(ok)right++;
-    if(!secStat[q.examSection]) secStat[q.examSection]={earned:0,full:0,right:0,count:0};
-    secStat[q.examSection].earned+=earned; secStat[q.examSection].full+=q.examScore;
+    const partial = !ok && earned>0;
+    if(!secStat[q.examSection]) secStat[q.examSection]={earned:0,full:0,right:0,partial:0,count:0};
+    secStat[q.examSection].earned+=earned; secStat[q.examSection].full+=maxScore;
     secStat[q.examSection].count++; if(ok) secStat[q.examSection].right++;
-    return {q,i,ans,ok,earned};
+    if(partial) secStat[q.examSection].partial++;
+    return {q,i,ans,ok,earned,maxScore,selfEvaluated:result.selfEvaluated,result};
   });
   let allSaved = true;
-  // 逐题追加记录（每题为独立追加写入，失败保留待保存队列）
+  exam._recordedRows = exam._recordedRows || {};
+  exam._pendingRows = exam._pendingRows || {};
+  // 逐题追加记录（每题为独立追加写入，失败保留待保存队列；重试时跳过已成功题目）
   for(const r of rows){
-    const ok = await recordAnswer(r.q, r.ok, 'exam');
-    if(!ok) allSaved = false;
+    if(exam._recordedRows[r.q.id]) continue;
+    let ok;
+    if(exam._pendingRows[r.q.id]) ok = await retryPendingAnswer();
+    else ok = await recordAnswer(r.q, r.result, 'exam', {preferExamScore:true});
+    if(!ok){
+      exam._pendingRows[r.q.id]=true;
+      allSaved=false;
+      break;
+    }
+    exam._recordedRows[r.q.id]=true;
+    delete exam._pendingRows[r.q.id];
   }
   const total=exam.questions.length, full=exam.full;
+  const partialTotal = rows.filter(r=>!r.ok && r.earned>0).length;
+  if(!allSaved){
+    exam._submitting=false;
+    if(submitBtn) submitBtn.disabled=false;
+    try { flushDraftSave({silent:true}); } catch(e) {}
+    toast('交卷数据尚未写入，已保留当前作答与待保存状态，请重试交卷','error');
+    return;
+  }
   const pct=full?Math.round(score/full*100):0;
-  STORE.data.examHistory.unshift({score,full,right,total,ts:now()});
-  if(STORE.data.examHistory.length>20) STORE.data.examHistory.pop();
+  if(!exam._historyAdded){
+    STORE.data.examHistory.unshift({score,full,right,partial:partialTotal,total,ts:now()});
+    if(STORE.data.examHistory.length>20) STORE.data.examHistory.pop();
+    exam._historyAdded=true;
+  }
   try{
     await STORE.savePartition('examHistory');
     updateSaveStatus();
@@ -1296,7 +1544,7 @@ async function submitExam(){
     handleSaveError(err, '成绩摘要保存失败');
   }
   // 保存本次作答记录（复用上面的 rows 判分结果，不覆盖同一试卷的历史作答）
-  if(window.HistoryModule){
+  if(allSaved && window.HistoryModule){
     try{
       await Promise.resolve(exam.paperSavePromise);
       if(exam.paperId) await window.HistoryModule.saveAttempt(exam, score, right, rows);
@@ -1305,29 +1553,52 @@ async function submitExam(){
       toast('作答记录保存失败','error');
     }
   }
-  if(allSaved) clearExamDraft();
-  else toast('部分交卷数据尚未写入，已保留草稿与待保存数据，请稍后重试','error');
+  if(!allSaved){
+    exam._submitting=false;
+    if(submitBtn) submitBtn.disabled=false;
+    try { flushDraftSave({silent:true}); } catch(e) {}
+    toast('交卷数据尚未写入，已保留当前作答与待保存状态，请重试交卷','error');
+    return;
+  }
+  exam.submitted=true;
+  exam._submitting=false;
+  clearExamDraft();
   $('#viewWrap').innerHTML = `<div class="page-head"><h2>成绩报告</h2><p>${exam.mode==='real'?'浙江专升本高数标准卷 · ':''}客观题自动判分，计算/综合题按自评计分</p></div>
   <div class="card result-card" style="margin-bottom:20px">
     <div class="result-score">${score}<small>/ ${full} 分</small></div>
     <div class="result-msg">${pct>=90?'优秀！':pct>=75?'良好！':pct>=60?'及格，继续加油':'还需努力，多刷错题'}</div>
-    <div class="result-detail"><div>答对 <b style="color:var(--success)">${right}</b></div><div>答错 <b style="color:var(--danger)">${total-right}</b></div><div>共 <b>${total}</b> 题</div></div>
+    <div class="result-detail" style="flex-wrap:wrap;gap:16px 26px">
+      <div>总得分 <b style="color:var(--primary)">${score}/${full}</b></div>
+      <div>完全正确 <b style="color:var(--success)">${right}</b></div>
+      <div>部分得分 <b style="color:var(--accent)">${partialTotal}</b></div>
+      <div>未得分 <b style="color:var(--danger)">${total-right-partialTotal}</b></div>
+      <div>共 <b>${total}</b> 题</div>
+    </div>
   </div>
   <div class="card" style="margin-bottom:20px"><h3 class="section-title"><span class="bar"></span>各题型得分</h3>
     <div class="score-grid">${['单选题','填空题','计算题','综合题'].filter(k=>secStat[k]).map(k=>{
       const s=secStat[k], p=s.full?Math.round(s.earned/s.full*100):0;
       return `<div class="score-card"><div class="sc-name">${k}</div><div class="sc-score">${s.earned}<span>/${s.full}</span></div>
-        <div class="sc-right">答对 ${s.right}/${s.count}</div>
+        <div class="sc-right">完全正确 ${s.right}/${s.count} · 部分得分 ${s.partial||0}</div>
         <div class="progress-bar"><div class="progress-fill" style="width:${p}%;background:${p>=70?'var(--success)':p>=40?'var(--accent)':'var(--danger)'}"></div></div></div>`;
     }).join('')}</div>
   </div>
   <div class="card"><h3 class="section-title"><span class="bar"></span>逐题解析</h3>
-    ${rows.map(r=>`<div style="padding:14px 0;border-bottom:1px solid var(--border)">
-      <div style="display:flex;justify-content:space-between;margin-bottom:6px"><b>第 ${r.i+1} 题（${r.q.examSection}·${r.q.examScore}分）<span style="color:${r.ok?'var(--success)':'var(--danger)'}">${r.q.autoJudge ? (r.ok?'✓ 正确':'✕ 错误') : `自评 ${r.earned}/${r.q.examScore} 分`}</span></b><span style="font-size:12px;color:var(--muted)">${esc(kpName(r.q.kp))} · 得 ${r.earned} 分</span></div>
+    ${rows.map(r=>{
+      const status = r.q.autoJudge
+        ? (r.ok ? `<span style="color:var(--success)">✓ 完全正确（${r.earned}/${r.maxScore}）</span>` : `<span style="color:var(--danger)">✕ 错误（0/${r.maxScore}）</span>`)
+        : (r.ok ? `<span style="color:var(--success)">✓ 完全正确 · 自评 ${r.earned}/${r.maxScore}</span>`
+          : r.earned>0 ? `<span style="color:var(--accent)">部分得分 ${r.earned}/${r.maxScore}（自评）</span>`
+          : `<span style="color:var(--danger)">✕ 0/${r.maxScore} 分（未得分）</span>`);
+      const ansColor = r.ok ? 'var(--success)' : (r.earned>0 ? 'var(--accent)' : 'var(--danger)');
+      return `<div style="padding:14px 0;border-bottom:1px solid var(--border)">
+      <div style="display:flex;justify-content:space-between;margin-bottom:6px"><b>第 ${r.i+1} 题（${r.q.examSection}·${r.maxScore}分）${status}</b><span style="font-size:12px;color:var(--muted)">${esc(kpName(r.q.kp))} · 得 ${r.earned} 分</span></div>
       <div style="font-size:14px;margin-bottom:6px">${mhtml(r.q.stem)}</div>
-      <div style="font-size:13px">你的答案：<b style="color:${r.ok?'var(--success)':'var(--danger)'}">${esc(r.ans||(r.q.autoJudge?'未作答':'见自评'))}</b>　正确答案：<b style="color:var(--success)">${mhtml(r.q.answer)}</b></div>
+      <div style="font-size:13px">你的答案：<b style="color:${ansColor}">${esc(r.ans||(r.q.autoJudge?'未作答':'自评 '+r.earned+'/'+r.maxScore+' 分'))}</b>　正确答案：<b style="color:var(--success)">${mhtml(r.q.answer)}</b></div>
+      ${r.q.rubric?`<div style="font-size:13px;color:var(--muted);margin-top:6px">评分要点：<span style="white-space:pre-wrap">${mhtml(r.q.rubric)}</span></div>`:''}
       <div style="font-size:13px;color:var(--muted);margin-top:6px">解析：${mhtml(r.q.analysis)}</div>
-    </div>`).join('')}
+    </div>`;
+    }).join('')}
     <div class="btn-row" style="margin-top:20px"><button class="btn btn-primary" id="eAgain">再组一卷</button><button class="btn btn-outline" id="eExportPdf2">⬇ 导出 PDF</button><button class="btn btn-outline" id="eExportWord2">⬇ 导出 Word</button><button class="btn btn-outline" id="eHome">返回总览</button></div>
   </div>`;
   $('#eAgain').addEventListener('click',renderExamSetup);
@@ -2134,7 +2405,7 @@ function initUI(){
   document.addEventListener('keydown',e=>{
     if(currentView!=='quiz'||!quiz||quiz.finished)return;
     const q=quiz.queue[quiz.idx];
-    if(q.type==='choice' && !quiz.submitted[q.id] && 'ABCD'.includes(e.key.toUpperCase())){
+    if(q.type==='choice' && !quiz.results[q.id] && !quiz.pendingResult[q.id] && !(quiz.gate && quiz.gate.isBusy(q.id)) && !quiz.busy[q.id] && 'ABCD'.includes(e.key.toUpperCase())){
       const k=e.key.toUpperCase();
       if(k.charCodeAt(0)-65 < q.options.length){ quiz.answers[q.id]=k; renderQuiz(); }
     }
