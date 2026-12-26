@@ -1171,6 +1171,8 @@ function flushDraftSave(opts){
   if(r.ok && !r.skipped && !(opts && opts.silent)) showAutoSaveTip();
   return r;
 }
+// 原生画板每次落笔结束/关闭时触发原考试草稿保存，保证画板未关闭也能拿到最新笔迹
+window.flushExamDraftForScratchpad = function(){ return flushDraftSave({ silent: true }); };
 function markExamQuestion(el){
   if(!exam || !el || !el.closest) return;
   const box=el.closest('.exam-q');

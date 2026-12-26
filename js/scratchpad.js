@@ -39,6 +39,10 @@
   let activePointerId = null, currentStroke = null;
   let penDetected = false, penWriting = false, lastPenTime = 0;
   const cleanups = [];
+  // 原生画板适配（仅 Capacitor Android 且 NativeScratchpad 插件可用时启用）
+  let nativeAdapter = null;
+  let nativeBusy = false, nativeOpening = false, nativeOpen = false;
+  let nativeFallbackShown = false, nativeFallbackPending = false;
 
   /* ---------- 事件注册与统一清理 ---------- */
   function on(el, ev, fn, opts) {
@@ -46,6 +50,9 @@
     cleanups.push(() => el.removeEventListener(ev, fn, opts));
   }
   function destroy() {
+    if (nativeAdapter && nativeAdapter.available && (nativeOpen || state.open)) {
+      try { nativeAdapter.close().catch(() => {}); } catch (e) {}
+    }
     cleanups.forEach(fn => fn());
     cleanups.length = 0;
     if (resizeObserver) { resizeObserver.disconnect(); resizeObserver = null; }
@@ -268,6 +275,8 @@
     try { localStorage.removeItem(STORAGE_KEY); } catch (e) {}
     if (ctx && canvas) redraw();
     if (toolsEl && toolsEl._updateTools) toolsEl._updateTools();
+    // 同步清空原生临时恢复状态，避免下次打开原生画板又出现旧笔迹
+    syncNativeState();
     if (!silent) showToast('草稿已清除');
   }
 
@@ -475,9 +484,154 @@
     }
   }
 
+  /* ---------- 原生画板适配与状态同步 ---------- */
+  function isNativeMode() {
+    return !!(nativeAdapter && nativeAdapter.isNativeAndroid && nativeAdapter.available);
+  }
+  function triggerDraftSave() {
+    // 原生画板落笔结束即同步回 Web 状态，并触发原考试草稿保存
+    try {
+      if (typeof window.flushExamDraftForScratchpad === 'function') window.flushExamDraftForScratchpad();
+    } catch (e) {}
+    try {
+      if (typeof window.CustomEvent === 'function') {
+        window.dispatchEvent(new window.CustomEvent('scratchpad:changed'));
+      }
+    } catch (e) {}
+  }
+  function syncNativeState() {
+    if (!isNativeMode()) return;
+    try { nativeAdapter.syncState(getState()); } catch (e) {}
+  }
+  function applyNativeState(payload) {
+    if (!nativeAdapter || !nativeAdapter.available) return;
+    const next = nativeAdapter.normalizeState(payload || {}, state);
+    state.strokes = next.strokes;
+    state.tool = next.tool;
+    state.color = next.color;
+    state.size = next.size;
+    state.history = [];
+    state.future = [];
+    const reason = payload && payload.reason;
+    const closed = reason === 'close' || reason === 'button' || reason === 'back';
+    if (closed) {
+      nativeOpen = false;
+      state.open = false;
+    }
+    // 原生模式不显示网页浮动面板，避免两套画板/两层触摸
+    if (panel) panel.hidden = true;
+    if (fab) {
+      fab.setAttribute('aria-expanded', String(!!state.open));
+      fab.setAttribute('title', state.open ? '收起草稿纸' : '打开草稿纸');
+    }
+    saveNow();
+    triggerDraftSave();
+  }
+  function handleNativeFallback() {
+    if (!nativeAdapter) return;
+    const shouldOpenWeb = !!(nativeOpening || state.open || nativeFallbackPending);
+    nativeFallbackPending = false;
+    nativeOpen = false;
+    if (shouldOpenWeb) {
+      state.open = true;
+      if (panel) panel.hidden = false;
+      if (fab) {
+        fab.setAttribute('aria-expanded', 'true');
+        fab.setAttribute('title', '收起草稿纸');
+      }
+      if (canvasWrap && ctx) {
+        if (rafId) cancelAnimationFrame(rafId);
+        rafId = requestAnimationFrame(() => { rafId = null; resizeCanvas(); });
+      }
+      saveNow();
+    }
+    if (!nativeFallbackShown) {
+      nativeFallbackShown = true;
+      if (shouldOpenWeb) {
+        showToast('原生画板不可用，已切换为网页草稿纸', 2600);
+      } else {
+        nativeFallbackPending = true;
+      }
+    }
+  }
+  function openNative() {
+    if (!nativeAdapter || nativeBusy) return;
+    if (!nativeAdapter.available) {
+      nativeOpening = true;
+      handleNativeFallback();
+      nativeOpening = false;
+      return;
+    }
+    nativeBusy = true;
+    nativeOpening = true;
+    nativeAdapter.init(applyNativeState).then(ok => {
+      if (!ok || !nativeAdapter.available) throw new Error('native-unavailable');
+      return nativeAdapter.open(getState());
+    }).then(() => {
+      nativeOpen = true;
+      state.open = true;
+      if (panel) panel.hidden = true;
+      if (fab) {
+        fab.setAttribute('aria-expanded', 'true');
+        fab.setAttribute('title', '收起草稿纸');
+      }
+      saveNow();
+    }).catch(() => {
+      handleNativeFallback();
+    }).then(() => {
+      nativeOpening = false;
+      nativeBusy = false;
+    });
+  }
+  function closeNative() {
+    if (!nativeAdapter || nativeBusy) return;
+    if (!nativeAdapter.available) {
+      state.open = false;
+      if (panel) panel.hidden = true;
+      if (fab) {
+        fab.setAttribute('aria-expanded', 'false');
+        fab.setAttribute('title', '打开草稿纸');
+      }
+      saveNow();
+      return;
+    }
+    if (!nativeOpen && !state.open) {
+      if (panel) panel.hidden = true;
+      if (fab) fab.setAttribute('aria-expanded', 'false');
+      return;
+    }
+    nativeBusy = true;
+    nativeAdapter.close().then(res => {
+      applyNativeState(res || { reason: 'close' });
+    }).catch(() => {
+      nativeOpen = false;
+      if (nativeAdapter && !nativeAdapter.available) {
+        nativeOpening = true;
+        handleNativeFallback();
+        nativeOpening = false;
+      } else {
+        state.open = false;
+        if (panel) panel.hidden = true;
+        if (fab) {
+          fab.setAttribute('aria-expanded', 'false');
+          fab.setAttribute('title', '打开草稿纸');
+        }
+      }
+      saveNow();
+    }).then(() => {
+      nativeBusy = false;
+    });
+  }
+
   /* ---------- 展开/收起、导出、提示 ---------- */
   function toggle(open, silent) {
-    state.open = typeof open === 'boolean' ? open : !state.open;
+    const wantOpen = typeof open === 'boolean' ? open : !state.open;
+    if (nativeAdapter && nativeAdapter.isNativeAndroid) {
+      if (wantOpen) openNative();
+      else closeNative();
+      return;
+    }
+    state.open = wantOpen;
     panel.hidden = !state.open;
     fab.setAttribute('aria-expanded', String(state.open));
     fab.setAttribute('title', state.open ? '收起草稿纸' : '打开草稿纸');
@@ -516,6 +670,12 @@
     load();
     buildDOM();
     applyPanel();
+    if (window.ScratchpadNative && typeof window.ScratchpadNative.createAdapter === 'function') {
+      nativeAdapter = window.ScratchpadNative.createAdapter({
+        Capacitor: window.Capacitor,
+        onFallback: () => handleNativeFallback()
+      });
+    }
     on(canvas, 'pointerdown', onPointerDown);
     on(canvas, 'pointermove', onPointerMove);
     on(canvas, 'pointerup', finishStroke);
@@ -538,7 +698,23 @@
     } else {
       on(window, 'resize', resizeCanvas);
     }
-    toggle(state.open, true);
+    if (nativeAdapter && nativeAdapter.isNativeAndroid) {
+      // 原生模式：不渲染/不展开网页面板，由原生全屏画板接管绘制
+      state.open = false;
+      panel.hidden = true;
+      fab.setAttribute('aria-expanded', 'false');
+      fab.setAttribute('title', '打开草稿纸');
+      if (nativeAdapter.available) {
+        nativeAdapter.init(applyNativeState).then(ok => {
+          if (!ok) nativeFallbackPending = true;
+        });
+      } else {
+        nativeFallbackPending = true;
+      }
+      saveNow();
+    } else {
+      toggle(state.open, true);
+    }
   }
 
   // 草稿快照：供试卷作答草稿关联保存/恢复（仅操作内存中的笔迹与现有持久化）
@@ -553,6 +729,7 @@
     if (ctx && canvas) redraw();
     if (toolsEl && toolsEl._updateTools) toolsEl._updateTools();
     saveNow();
+    syncNativeState();
     return true;
   }
   // 全量备份用：导出/恢复草稿纸完整状态（含笔迹、工具、面板）
@@ -570,7 +747,9 @@
   }
   function restoreState(s) {
     if (!s || typeof s !== 'object') return false;
-    if (typeof s.open === 'boolean') state.open = s.open;
+    const useNative = isNativeMode();
+    if (typeof s.open === 'boolean' && !useNative) state.open = s.open;
+    if (useNative) state.open = false;
     if (s.tool === 'pen' || s.tool === 'eraser') state.tool = s.tool;
     if (COLORS.some(c => c.value === s.color)) state.color = s.color;
     if (SIZES.some(x => x.v === s.size)) state.size = s.size;
@@ -586,15 +765,16 @@
     state.history = [];
     state.future = [];
     if (panel && fab) {
-      panel.hidden = !state.open;
-      fab.setAttribute('aria-expanded', String(state.open));
-      fab.setAttribute('title', state.open ? '收起草稿纸' : '打开草稿纸');
+      panel.hidden = useNative ? true : !state.open;
+      fab.setAttribute('aria-expanded', String(useNative ? false : state.open));
+      fab.setAttribute('title', (!useNative && state.open) ? '收起草稿纸' : '打开草稿纸');
       applyPanel();
     }
     if (toolsEl && toolsEl._updateTools) toolsEl._updateTools();
     saveNow();
+    syncNativeState();
     if (rafId) cancelAnimationFrame(rafId);
-    if (state.open && canvas) rafId = requestAnimationFrame(() => { rafId = null; resizeCanvas(); });
+    if (!useNative && state.open && canvas) rafId = requestAnimationFrame(() => { rafId = null; resizeCanvas(); });
     return true;
   }
 

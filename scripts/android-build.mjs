@@ -5,7 +5,8 @@ import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const androidDir = path.join(root, 'android');
-const mode = process.argv[2] === 'release' ? 'release' : 'debug';
+const arg = process.argv[2];
+const mode = arg === 'release' || arg === 'test' ? arg : 'debug';
 
 if (!fs.existsSync(androidDir)) {
   console.error('未找到 android 工程，请先运行 npm run android:add（需要 Android SDK）');
@@ -22,7 +23,7 @@ if (!env.JAVA_HOME) {
 }
 
 const isWin = process.platform === 'win32';
-const task = mode === 'release' ? 'assembleRelease' : 'assembleDebug';
+const task = mode === 'release' ? 'assembleRelease' : (mode === 'test' ? 'testDebugUnitTest' : 'assembleDebug');
 const cmd = isWin ? (process.env.ComSpec || 'cmd.exe') : './gradlew';
 const args = isWin ? ['/d', '/s', '/c', `gradlew.bat ${task}`] : [task];
 const res = spawnSync(cmd, args, { cwd: androidDir, env, stdio: 'inherit' });
@@ -33,6 +34,10 @@ if (res.error) {
 if (res.status !== 0) {
   console.error(`Gradle ${task} 失败，退出码：${res.status}`);
   process.exit(res.status || 1);
+}
+if (mode === 'test') {
+  console.log('[android:build] JVM 单元测试通过：testDebugUnitTest');
+  process.exit(0);
 }
 
 const outDir = path.join(androidDir, 'app', 'build', 'outputs', 'apk', mode);

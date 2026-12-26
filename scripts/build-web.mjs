@@ -18,6 +18,7 @@ const required = [
   'js/answer-normalize.js',
   'js/math-input.js',
   'js/math-render.js',
+  'js/scratchpad-native.js',
   'js/scratchpad.js',
   'js/history.js',
   'js/data-questions.js',

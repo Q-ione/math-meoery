@@ -29,9 +29,11 @@ test('Capacitor 依赖同主版本且 npm scripts 覆盖构建/同步/debug/rele
   assert.match(pkg.scripts['cap:sync'], /cap sync android/);
   assert.match(pkg.scripts['android:debug'], /npm run cap:sync/);
   assert.match(pkg.scripts['android:release'], /npm run cap:sync/);
+  assert.match(pkg.scripts['android:test'], /android-build\.mjs test/);
   const buildScript = read('scripts/android-build.mjs');
   assert.match(buildScript, /assembleDebug/);
   assert.match(buildScript, /assembleRelease/);
+  assert.match(buildScript, /testDebugUnitTest/);
   assert.match(buildScript, /未签名/);
 });
 
@@ -48,7 +50,7 @@ test('build-web 只拷贝完整网页资源到 www，不含 tests/.screenshots/n
   const res = spawnSync(process.execPath, [path.join(root, 'scripts', 'build-web.mjs')], { cwd: root, encoding: 'utf8' });
   assert.equal(res.status, 0, res.stderr || res.stdout);
   const www = path.join(root, 'www');
-  for (const rel of ['index.html', 'css/style.css', 'css/history.css', 'css/math-input.css', 'css/scratchpad.css', 'js/app.js', 'js/storage-layer.js', 'js/score-model.js', 'js/question-model.js', 'js/answer-normalize.js', 'js/math-input.js', 'js/math-render.js', 'js/scratchpad.js', 'js/history.js', 'js/data-questions.js', 'js/data-knowledge.js', 'js/bank-migrate.js', 'js/data-backup.js', 'js/exam-draft.js', 'js/exam-export.js']) {
+  for (const rel of ['index.html', 'css/style.css', 'css/history.css', 'css/math-input.css', 'css/scratchpad.css', 'js/app.js', 'js/storage-layer.js', 'js/score-model.js', 'js/question-model.js', 'js/answer-normalize.js', 'js/math-input.js', 'js/math-render.js', 'js/scratchpad-native.js', 'js/scratchpad.js', 'js/history.js', 'js/data-questions.js', 'js/data-knowledge.js', 'js/bank-migrate.js', 'js/data-backup.js', 'js/exam-draft.js', 'js/exam-export.js']) {
     assert.ok(fs.existsSync(path.join(www, rel)), 'www 缺少 ' + rel);
   }
   for (const rel of ['tests', '.screenshots', 'node_modules', '.git', 'android', 'package.json', 'package-lock.json', 'capacitor.config.json', 'www']) {
@@ -65,7 +67,7 @@ test('build-web 只拷贝完整网页资源到 www，不含 tests/.screenshots/n
     if (/^(#|data:|javascript:)/i.test(ref)) continue;
     assert.ok(fs.existsSync(path.join(www, ref.split('?')[0])), '页面引用的资源不存在：' + ref);
   }
-  // 输出文件数应为 index.html + css 4 + js 15 = 20
+  // 输出文件数应为 index.html + css 4 + js 16 = 21
   const files = [];
   (function walk(dir, prefix = '') {
     for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -73,7 +75,7 @@ test('build-web 只拷贝完整网页资源到 www，不含 tests/.screenshots/n
       if (ent.isDirectory()) walk(path.join(dir, ent.name), rel); else files.push(rel);
     }
   })(www);
-  assert.equal(files.length, 20);
+  assert.equal(files.length, 21);
   assert.ok(files.every(f => f === 'index.html' || f.startsWith('css/') || f.startsWith('js/')));
 });
 
