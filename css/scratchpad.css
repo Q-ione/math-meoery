@@ -1,0 +1,187 @@
+/* ============================================================
+ * 草稿纸悬浮组件样式（独立文件，不影响原有布局与交互）
+ * ============================================================ */
+#scratchpad-root {
+  --sp-z: 9998;
+  --sp-primary: #4f46e5;
+  --sp-border: rgba(100, 116, 139, .25);
+  --sp-ink: #1f2329;
+}
+
+/* 右下角悬浮入口按钮：收起时仅保留此小按钮 */
+.sp-fab {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: var(--sp-z);
+  width: 48px;
+  height: 48px;
+  border: none;
+  border-radius: 50%;
+  background: linear-gradient(135deg, #4f46e5, #2563eb);
+  color: #fff;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 6px 20px rgba(37, 99, 235, .35);
+  transition: transform .15s ease, box-shadow .15s ease;
+  -webkit-tap-highlight-color: transparent;
+}
+.sp-fab:hover { transform: translateY(-2px); box-shadow: 0 8px 26px rgba(37, 99, 235, .45); }
+.sp-fab:active { transform: scale(.94); }
+.sp-fab svg { width: 22px; height: 22px; pointer-events: none; }
+
+/* 可拖动、可调大小的悬浮面板（背景半透明） */
+.sp-panel {
+  position: fixed;
+  right: 20px;
+  bottom: 80px;
+  z-index: var(--sp-z);
+  width: 400px;
+  height: 320px;
+  min-width: 260px;
+  min-height: 200px;
+  max-width: calc(100vw - 24px);
+  max-height: calc(100vh - 100px);
+  display: flex;
+  flex-direction: column;
+  background: rgba(255, 255, 255, .90);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+  border: 1px solid var(--sp-border);
+  border-radius: 14px;
+  box-shadow: 0 14px 40px rgba(15, 23, 42, .20);
+  overflow: hidden;
+  color: var(--sp-ink);
+  font-family: inherit;
+}
+.sp-panel[hidden] { display: none; }
+
+/* 拖动条 */
+.sp-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  padding: 8px 10px;
+  background: rgba(241, 245, 249, .88);
+  border-bottom: 1px solid var(--sp-border);
+  cursor: move;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+  font-size: 13px;
+  font-weight: 600;
+}
+.sp-title { flex: 1; white-space: nowrap; }
+.sp-mode { font-size: 11px; font-weight: 400; color: #64748b; }
+.sp-head-btn {
+  border: none;
+  background: transparent;
+  color: #475569;
+  font-size: 12px;
+  padding: 3px 7px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.sp-head-btn:hover { background: rgba(15, 23, 42, .08); }
+.sp-head-btn.danger:hover { color: #dc2626; background: rgba(220, 38, 38, .10); }
+
+/* 工具栏 */
+.sp-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--sp-border);
+}
+.sp-tool {
+  border: 1px solid var(--sp-border);
+  background: rgba(255, 255, 255, .85);
+  color: var(--sp-ink);
+  font-size: 12px;
+  line-height: 1;
+  padding: 5px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background .12s, border-color .12s;
+}
+.sp-tool:hover { background: #eef2ff; }
+.sp-tool.active { background: var(--sp-primary); color: #fff; border-color: var(--sp-primary); }
+.sp-tool:disabled { opacity: .4; cursor: not-allowed; }
+.sp-color {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 2px solid transparent;
+  padding: 0;
+  cursor: pointer;
+  box-shadow: 0 0 0 1px rgba(15, 23, 42, .15);
+}
+.sp-color.active { border-color: #fff; box-shadow: 0 0 0 2px var(--sp-primary); }
+.sp-sep { width: 1px; height: 18px; background: var(--sp-border); margin: 0 2px; }
+
+/* 画布区域：touch-action: none 防止绘制时页面滚动/缩放 */
+.sp-canvas-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+.sp-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+  cursor: crosshair;
+}
+
+/* 右下角缩放手柄 */
+.sp-resize {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 20px;
+  height: 20px;
+  cursor: nwse-resize;
+  touch-action: none;
+  background: linear-gradient(135deg, transparent 50%, rgba(100, 116, 139, .45) 50%, rgba(100, 116, 139, .45) 65%, transparent 65%, transparent 78%, rgba(100, 116, 139, .45) 78%, rgba(100, 116, 139, .45) 92%, transparent 92%);
+}
+
+/* 组件内轻提示 */
+.sp-toast {
+  position: absolute;
+  left: 50%;
+  bottom: 10px;
+  transform: translateX(-50%);
+  background: rgba(15, 23, 42, .85);
+  color: #fff;
+  font-size: 12px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity .2s;
+  white-space: nowrap;
+}
+.sp-toast.show { opacity: 1; }
+
+/* 移动端：展开为全屏 */
+@media (max-width: 768px) {
+  .sp-panel {
+    inset: 0 !important;
+    width: auto !important;
+    height: auto !important;
+    max-width: none !important;
+    max-height: none !important;
+    border-radius: 0;
+    border: none;
+  }
+  .sp-head { cursor: default; padding-top: calc(8px + env(safe-area-inset-top)); }
+  .sp-resize { display: none; }
+  .sp-fab { right: 16px; bottom: calc(16px + env(safe-area-inset-bottom)); }
+}

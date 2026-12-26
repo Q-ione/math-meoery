@@ -1,0 +1,1788 @@
+/* ============================================================
+ * 专升本高数刷题宝 - 核心逻辑
+ * 数据持久化：localStorage
+ * ============================================================ */
+
+/* ---------- 存储层 ---------- */
+const SETTINGS_DEFAULTS = {
+  theme: 'light',                             // 主题：light | dark
+  practiceCount: 10,                          // 刷题模式默认题目数量
+  autoNext: false,                            // 答对后自动下一题
+  apiBaseUrl: 'https://api.openai.com/v1',    // AI 接口地址（OpenAI 兼容）
+  apiKey: '',                                 // AI 接口密钥（仅保存在本地）
+  apiModel: 'gpt-4o-mini',                    // AI 接口模型
+  ocr: {                                      // 草稿纸公式识别 OCR 配置（不硬编码 Key）
+    provider: '',                             // simpletex | mathpix | custom
+    baseUrl: '',
+    apiKey: '',
+    timeoutMs: 15000
+  }
+};
+const STORE = {
+  key: 'zsbk_math_v1',
+  data: null,
+  defaults(){
+    return {
+      questions: QUESTION_BANK.map(q => ({...q})),  // 题库（可增删改）
+      records: [],        // 做题记录 {qid, correct, ts, mode}
+      wrong: {},          // 错题本 {qid: {count, lastTs, chapter, kp}}
+      mastery: {},        // 知识点掌握 {kpId: {right, total}}
+      recite: {},         // 背诵标记 {kpId: 'known'|'unknown'}
+      examHistory: [],    // 组卷成绩
+      aiGenerated: [],    // AI生成题缓存
+      settings: {...SETTINGS_DEFAULTS}            // 用户设置
+    };
+  },
+  bankVerKey: 'zsbk_math_bank_ver',
+  stemPatchKey: 'zsbk_math_stem_ver',
+  load(){
+    try {
+      const raw = localStorage.getItem(this.key);
+      this.data = raw ? JSON.parse(raw) : this.defaults();
+    } catch(e){ this.data = this.defaults(); }
+    // 兼容性：补齐字段
+    const d = this.defaults();
+    for (const k in d) if (this.data[k] === undefined) this.data[k] = d[k];
+    // 设置字段合并，补齐后续新增的配置项
+    this.data.settings = Object.assign({}, SETTINGS_DEFAULTS, this.data.settings || {});
+    this.data.settings.ocr = Object.assign({}, SETTINGS_DEFAULTS.ocr, this.data.settings.ocr || {});
+    // 题库版本迁移：题库内容升级后自动刷新本地缓存，保留用户自建题目；
+    // 因题目重新编号，旧做题记录会失效，故一并重置个人数据。
+    const savedVer = parseInt(localStorage.getItem(this.bankVerKey) || '1', 10);
+    const curVer = (typeof BANK_VERSION !== 'undefined') ? BANK_VERSION : 1;
+    if (savedVer < curVer) {
+      const custom = (this.data.questions || []).filter(q => /^[uia]/.test(String(q.id)));
+      this.data = this.defaults();
+      this.data.questions = [...this.data.questions, ...custom];
+      try { localStorage.setItem(this.bankVerKey, String(curVer)); } catch(e){}
+      this.save();
+      this._migrated = true;
+    }
+    // 题干措辞补丁：仅同步个别重名题的题干，不动题号与个人做题记录
+    const savedStemVer = parseInt(localStorage.getItem(this.stemPatchKey) || '0', 10);
+    if (savedStemVer < 1) {
+      const patches = {
+        q279: '下列广义积分发散的是（ ）【第1组】',
+        q281: '下列广义积分发散的是（ ）【第2组】'
+      };
+      (this.data.questions || []).forEach(q => { if (patches[q.id]) q.stem = patches[q.id]; });
+      try { localStorage.setItem(this.stemPatchKey, '1'); } catch(e){}
+      this.save();
+    }
+    return this.data;
+  },
+  save(){
+    try { localStorage.setItem(this.key, JSON.stringify(this.data)); }
+    catch(e){ toast('存储空间不足','error'); }
+  },
+  reset(){ this.data = this.defaults(); this.save(); }
+};
+STORE.load();
+function applyTheme(){
+  document.documentElement.dataset.theme = STORE.data.settings.theme === 'dark' ? 'dark' : 'light';
+}
+applyTheme();
+
+/* ---------- 工具函数 ---------- */
+const $ = (s, root=document) => root.querySelector(s);
+const $$ = (s, root=document) => Array.from(root.querySelectorAll(s));
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+/* 将含数学符号的文本按试卷风格排版（变量斜体、LaTeX 公式渲染），其余文本保持原样转义 */
+const mhtml = s => (window.MathText ? MathText.render(s) : esc(s));
+const now = () => Date.now();
+function shuffle(arr){ const a=[...arr]; for(let i=a.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[a[i],a[j]]=[a[j],a[i]];} return a; }
+function fmtTime(ts){ const d=new Date(ts); return `${d.getMonth()+1}/${d.getDate()} ${d.getHours()}:${String(d.getMinutes()).padStart(2,'0')}`; }
+
+function toast(msg, type=''){
+  const el = document.createElement('div');
+  el.className = 'toast ' + type;
+  el.innerHTML = (type==='success'?'✓ ':type==='error'?'✕ ':'') + esc(msg);
+  $('#toastRoot').appendChild(el);
+  setTimeout(()=>{ el.style.opacity='0'; el.style.transition='opacity .3s'; setTimeout(()=>el.remove(),300); }, 2600);
+}
+
+function modal(title, bodyHtml, footHtml, wide=false){
+  const root = $('#modalRoot');
+  root.innerHTML = `<div class="modal-mask"><div class="modal ${wide?'wide':''}">
+    <div class="modal-head"><h3>${esc(title)}</h3><button class="modal-close" data-close>×</button></div>
+    <div class="modal-body">${bodyHtml}</div>
+    ${footHtml ? `<div class="modal-foot">${footHtml}</div>` : ''}
+  </div></div>`;
+  root.querySelector('.modal-mask').addEventListener('click', e=>{ if(e.target.classList.contains('modal-mask')) closeModal(); });
+  root.querySelector('[data-close]').addEventListener('click', closeModal);
+}
+function closeModal(){ $('#modalRoot').innerHTML=''; }
+
+function chName(id){ const c=CHAPTERS.find(x=>x.id===id); return c?c.name:'未知章节'; }
+function kpObj(id){ return KNOWLEDGE_POINTS.find(x=>x.id===id); }
+function kpName(id){ const k=kpObj(id); return k?k.name:'未分类'; }
+function getQuestion(qid){ return STORE.data.questions.find(q=>q.id===qid); }
+const diffText = {1:'基础',2:'中等',3:'较难'};
+
+/* ---------- 统计计算 ---------- */
+function calcStats(){
+  const d = STORE.data;
+  const total = d.questions.length;
+  const doneIds = new Set(d.records.map(r=>r.qid));
+  const done = doneIds.size;
+  const right = d.records.filter(r=>r.correct).length;
+  const attempts = d.records.length;
+  const acc = attempts ? Math.round(right/attempts*100) : 0;
+  const wrongCount = Object.keys(d.wrong).length;
+  return {total, done, right, attempts, acc, wrongCount, progress: total?Math.round(done/total*100):0};
+}
+
+/* 计算知识点薄弱度：错误率越高、答错次数越多越薄弱 */
+function calcWeak(){
+  const d = STORE.data;
+  const arr = [];
+  KNOWLEDGE_POINTS.forEach(k=>{
+    const m = d.mastery[k.id] || {right:0,total:0};
+    const wrongRelated = Object.values(d.wrong).filter(w=>w.kp===k.id).length;
+    if(m.total===0 && wrongRelated===0) return;
+    const errRate = m.total ? (m.total-m.right)/m.total : 1;
+    // 薄弱分 = 错误率*70 + 错题堆积*10，封顶100
+    const score = Math.min(100, Math.round(errRate*70 + wrongRelated*10));
+    arr.push({...k, ...m, wrongRelated, errRate, score});
+  });
+  return arr.sort((a,b)=>b.score-a.score);
+}
+
+/* 记录一次作答 */
+function recordAnswer(q, correct, mode='practice'){
+  const d = STORE.data;
+  d.records.push({qid:q.id, correct, ts:now(), mode});
+  // 知识点掌握度
+  if(!d.mastery[q.kp]) d.mastery[q.kp]={right:0,total:0};
+  d.mastery[q.kp].total++;
+  if(correct) d.mastery[q.kp].right++;
+  // 错题本
+  if(!correct){
+    if(!d.wrong[q.id]) d.wrong[q.id]={count:0, lastTs:0, chapter:q.chapter, kp:q.kp};
+    d.wrong[q.id].count++;
+    d.wrong[q.id].lastTs=now();
+  } else {
+    // 答对了就从错题本移除（重刷掌握）
+    if(d.wrong[q.id]) delete d.wrong[q.id];
+  }
+  STORE.save();
+  updateBadges();
+}
+
+/* ---------- 导航 ---------- */
+const VIEW_TITLES = {
+  dashboard:'学习总览', practice:'刷题模式', chapter:'章节练习', ai:'AI 智能出题',
+  wrong:'错题本', weak:'错题重刷', knowledge:'知识点总结', recite:'背知识点',
+  exam:'随机组卷', bank:'题库管理', history:'试卷历史', wrongbook:'错题复习', settings:'设置'
+};
+let currentView = 'dashboard';
+
+function navigate(view, opts){
+  // 答题中离开：先同步保存草稿，有作答内容时再确认一次（避免误触返回导致进度丢失）
+  if(currentView==='exam' && exam && !exam.submitted && view!=='exam' && !(opts && opts.skipDraftGuard)){
+    flushDraftSave({silent:true});
+    if(hasExamWork(exam) && !confirm('当前作答尚未提交，确定离开吗？作答进度已自动保存，可稍后继续作答。')) return false;
+  }
+  currentView = view;
+  $$('.nav-item').forEach(n=>n.classList.toggle('active', n.dataset.view===view));
+  $('#topbarTitle').textContent = VIEW_TITLES[view] || '学习总览';
+  $('#sidebar').classList.remove('open');
+  renderView(view);
+  window.scrollTo(0,0);
+  return true;
+}
+
+function renderView(view){
+  const map = {
+    dashboard: renderDashboard, practice: renderPracticeSetup, chapter: renderChapter,
+    wrong: renderWrong, weak: renderWeak, knowledge: renderKnowledge, recite: renderRecite,
+    exam: renderExamSetup, bank: renderBank, ai: renderAI, settings: renderSettings,
+    history: () => window.HistoryModule && window.HistoryModule.renderHistory(),
+    wrongbook: () => window.HistoryModule && window.HistoryModule.renderWrongbook()
+  };
+  (map[view]||renderDashboard)();
+}
+
+function updateBadges(){
+  const wc = Object.keys(STORE.data.wrong).length;
+  $('#wrongBadge').textContent = wc;
+  const weak = calcWeak().filter(w=>w.score>=40).length;
+  $('#weakBadge').textContent = weak;
+  const s = calcStats();
+  $('#sideProgress').textContent = s.progress+'%';
+  $('#sideProgressFill').style.width = s.progress+'%';
+  $('#topbarStats').innerHTML = `<span>题库 <b>${s.total}</b></span><span>已做 <b>${s.done}</b></span><span>正确率 <b>${s.acc}%</b></span>`;
+}
+
+/* ============================================================
+ * 视图 1：学习总览
+ * ============================================================ */
+function renderDashboard(){
+  const s = calcStats();
+  const weakTop = calcWeak().slice(0,5);
+  $('#viewWrap').innerHTML = `
+    <div class="page-head">
+      <h2>你好，加油备考！</h2>
+      <p>浙江专升本高等数学 · 坚持每日刷题，薄弱点逐个击破</p>
+    </div>
+    <div class="stat-grid">
+      <div class="stat-card c1"><div class="stat-ico">▤</div><div class="stat-info"><div class="num">${s.total}</div><div class="label">题库总题数</div></div></div>
+      <div class="stat-card c2"><div class="stat-ico">✓</div><div class="stat-info"><div class="num">${s.done}</div><div class="label">已做题目</div></div></div>
+      <div class="stat-card c3"><div class="stat-ico">✕</div><div class="stat-info"><div class="num">${s.wrongCount}</div><div class="label">待攻克错题</div></div></div>
+      <div class="stat-card c4"><div class="stat-ico">◎</div><div class="stat-info"><div class="num">${s.acc}%</div><div class="label">总正确率</div></div></div>
+    </div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:20px">
+      <div class="card">
+        <h3 class="section-title"><span class="bar"></span>快速开始</h3>
+        <div class="btn-row">
+          <button class="btn btn-primary" data-go="practice">✎ 开始刷题</button>
+          <button class="btn btn-ghost" data-go="weak">◎ 错题重刷</button>
+          <button class="btn btn-outline" data-go="exam">▧ 随机组卷</button>
+          <button class="btn btn-outline" data-go="ai">✦ AI 出题</button>
+        </div>
+        <div style="margin-top:22px">
+          <div class="section-title"><span class="bar"></span>各章进度</div>
+          ${CHAPTERS.map(c=>{
+            const qs=STORE.data.questions.filter(q=>q.chapter===c.id);
+            const dn=qs.filter(q=>s_done(q.id)).length;
+            const pct=qs.length?Math.round(dn/qs.length*100):0;
+            return `<div style="margin-bottom:10px"><div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:4px"><span>第${c.id}章 ${c.name}</span><span style="color:var(--muted)">${dn}/${qs.length}</span></div><div class="progress-bar"><div class="progress-fill" style="width:${pct}%;background:var(--primary)"></div></div></div>`;
+          }).join('')}
+        </div>
+      </div>
+      <div class="card">
+        <h3 class="section-title"><span class="bar"></span>最薄弱知识点</h3>
+        ${weakTop.length ? weakTop.map((w,i)=>{
+          const color = w.score>=60?'var(--danger)':w.score>=35?'var(--accent)':'var(--success)';
+          return `<div style="margin-bottom:12px"><div style="display:flex;justify-content:space-between;font-size:13px;margin-bottom:4px"><span>${i+1}. ${esc(w.name)}</span><span style="color:${color};font-weight:700">薄弱 ${w.score}</span></div><div class="weak-bar"><div class="weak-bar-fill" style="width:${w.score}%;background:${color}"></div></div></div>`;
+        }).join('') : '<div class="empty"><div class="empty-ico">◈</div><p>还没有做题数据<br>开始刷题后这里会显示薄弱知识点</p></div>'}
+        <button class="btn btn-ghost btn-sm" data-go="weak" style="margin-top:8px">针对性重刷 →</button>
+      </div>
+    </div>`;
+  $$('[data-go]').forEach(b=>b.addEventListener('click',()=>navigate(b.dataset.go)));
+}
+function s_done(qid){ return STORE.data.records.some(r=>r.qid===qid); }
+
+/* ============================================================
+ * 通用答题引擎
+ * ============================================================ */
+let quiz = null; // {queue, idx, answers, mode, correctCount, finished}
+function startQuiz(questions, mode, title){
+  if(!questions.length){ toast('没有符合条件的题目','error'); return; }
+  quiz = {queue:questions, idx:0, answers:{}, submitted:{}, mode, title, correctCount:0, finished:false};
+  currentView='quiz';
+  $('#topbarTitle').textContent = title;
+  renderQuiz();
+}
+function renderQuiz(){
+  const q = quiz.queue[quiz.idx];
+  const total = quiz.queue.length;
+  const pct = Math.round(quiz.idx/total*100);
+  const isFill = q.type==='fill';
+  const isSolve = q.type==='solve';
+  const ans = quiz.answers[q.id];
+  const answered = quiz.submitted[q.id]===true;
+  let optsHtml='';
+  if(isSolve){
+    optsHtml = `<div style="background:var(--bg);border-radius:10px;padding:16px;color:var(--muted);font-size:14px;line-height:1.8">这是一道解答/证明题。请先在草稿纸上独立完成，然后点击下方「查看参考答案」自行对照。</div>`;
+  } else if(!isFill){
+    optsHtml = q.options.map((o,i)=>{
+      const key='ABCD'[i];
+      let cls='q-option';
+      if(answered){
+        if(key===q.answer) cls+=' correct';
+        else if(key===ans) cls+=' wrong';
+      } else if(ans===key) cls+=' selected';
+      return `<div class="${cls}" data-key="${key}"><span class="key">${key}</span><span>${mhtml(o)}</span></div>`;
+    }).join('');
+  } else {
+    optsHtml = `<input type="text" class="fill-input" id="fillAns" placeholder="请输入你的答案" value="${answered?esc(ans):''}" ${answered?'disabled':''}>`;
+  }
+  let feedbackHtml='';
+  if(answered){
+    if(isSolve){
+      feedbackHtml = `<div class="feedback right">
+        <div class="fb-title">📖 参考答案（解答/证明题需自行对照）</div>
+        <div class="fb-ans"><span class="fb-label">答案：</span>${mhtml(q.answer)}</div>
+        <div><span class="fb-label">详解：</span>${mhtml(q.analysis||'暂无解析')}</div>
+        <div style="margin-top:10px;font-size:13px;color:var(--muted)">对照后请在下方自评，计入正确率：</div>
+        <div class="btn-row" style="margin-top:8px"><button class="btn btn-success btn-sm" id="selfRight">✓ 我做对了</button><button class="btn btn-danger btn-sm" id="selfWrong">✕ 我做错了</button></div>
+        <div style="margin-top:6px"><span class="tag ch">${esc(chName(q.chapter))}</span><span class="tag kp">${esc(kpName(q.kp))}</span></div>
+      </div>`;
+    } else {
+      const fillRes = isFill ? checkFillAnswer(ans, q.answer) : { correct:false, formatDiff:false };
+      const right = ans===q.answer || (isFill && fillRes.correct);
+      feedbackHtml = `<div class="feedback ${right?'right':'wrong'}">
+        <div class="fb-title">${right?'✓ 回答正确':'✕ 回答错误'}</div>
+        ${isFill && right && fillRes.formatDiff ? `<div class="fb-hint">💡 你的写法与标准答案格式不同，但已识别为等价表达式，按正确计分。</div>` : ''}
+        <div class="fb-ans"><span class="fb-label">正确答案：</span>${mhtml(q.answer)}${!isFill && q.options && q.options['ABCD'.indexOf(q.answer)] ? ' · '+mhtml(q.options['ABCD'.indexOf(q.answer)]) : ''}</div>
+        <div><span class="fb-label">解析：</span>${mhtml(q.analysis||'暂无解析')}</div>
+        <div style="margin-top:6px"><span class="tag ch">${esc(chName(q.chapter))}</span><span class="tag kp">${esc(kpName(q.kp))}</span></div>
+      </div>`;
+    }
+  }
+  $('#viewWrap').innerHTML = `<div class="quiz-shell">
+    <div class="quiz-head">
+      <div class="quiz-progress"><span class="q-counter">${quiz.idx+1} / ${total}</span><div class="progress-bar"><div class="progress-fill" style="width:${pct}%"></div></div></div>
+      <button class="btn btn-outline btn-sm" id="quitQuiz">退出</button>
+    </div>
+    ${feedbackHtml}
+    <div class="q-card">
+      <span class="q-type-tag ${isFill?'fill':''}">${isSolve?'解答题':isFill?'填空题':'选择题'} · ${diffText[q.difficulty]||'中等'}</span>
+      <div class="q-stem">${mhtml(q.stem)}</div>
+      <div class="q-options">${optsHtml}</div>
+      <div class="q-actions">
+        ${!answered ? `<button class="btn btn-primary" id="submitAns">${isSolve?'查看参考答案':'提交答案'}</button>` : (isSolve ? '' : `<button class="btn btn-primary" id="nextQ">${quiz.idx===total-1?'查看结果':'下一题 →'}</button>`)}
+      </div>
+    </div>
+  </div>`;
+
+  $('#quitQuiz').addEventListener('click', ()=>navigate(currentView==='quiz'?'dashboard':currentView));
+  if(!isFill){
+    $$('.q-option').forEach(o=>o.addEventListener('click',()=>{
+      if(answered) return;
+      quiz.answers[q.id]=o.dataset.key;
+      renderQuiz();
+    }));
+  } else if(!answered){
+    $('#fillAns').addEventListener('input', e=>{ quiz.answers[q.id]=e.target.value; });
+    // 填空题插入公式输入工具栏（处于答题卡内，展开在输入框下方，不遮挡题目；已作答后不挂载）
+    if(window.MathInput) window.MathInput.attach($('#fillAns'));
+  }
+  if(!answered){
+    $('#submitAns').addEventListener('click', ()=>{
+      if(isSolve){ quiz.submitted[q.id]=true; renderQuiz(); return; }
+      if(quiz.answers[q.id]===undefined || quiz.answers[q.id]===''){ toast('请先作答','error'); return; }
+      quiz.submitted[q.id]=true;
+      const right = quiz.answers[q.id]===q.answer || (isFill && checkFillAnswer(quiz.answers[q.id], q.answer).correct);
+      if(right) quiz.correctCount++;
+      recordAnswer(q, right, quiz.mode);
+      renderQuiz();
+      // 答对且开启「自动下一题」时自动前进
+      if(right && STORE.data.settings.autoNext){
+        const cur = quiz;
+        setTimeout(()=>{ if(currentView==='quiz' && quiz===cur && cur.submitted[q.id]) goNext(); }, 1200);
+      }
+    });
+  } else if(isSolve){
+    $('#selfRight').addEventListener('click', ()=>{ quiz.correctCount++; recordAnswer(q, true, quiz.mode); goNext(); });
+    $('#selfWrong').addEventListener('click', ()=>{ recordAnswer(q, false, quiz.mode); goNext(); });
+  } else {
+    $('#nextQ').addEventListener('click', goNext);
+  }
+}
+function goNext(){
+  if(quiz.idx===quiz.queue.length-1) showQuizResult();
+  else { quiz.idx++; renderQuiz(); }
+}
+// 答案标准化：兼容 π/pi、y= 前缀、a/b 与 LaTeX 分数、上标/根号/空格等写法差异（见 answer-normalize.js）
+function normalize(s){
+  if(window.AnswerCheck) return window.AnswerCheck.normalize(s);
+  return String(s).replace(/\s+/g,'').replace(/[，,]/g,',').replace(/[。．]/g,'.').toLowerCase();
+}
+// 填空判分：先比较标准化结果，再尝试简单表达式等价；不改变原有严格相等判断，只做兼容扩展
+function checkFillAnswer(user, expected){
+  if(window.AnswerCheck) return window.AnswerCheck.check(user, expected);
+  return { correct: !!user && normalize(user)===normalize(expected), formatDiff: false };
+}
+// 自评得分换算：兼容旧版布尔自评（true=满分/false=0分）与新版数字分值（0~满分）
+function selfEvalScore(q, val){
+  if(val===undefined || val===null || val==='') return null;
+  if(val===true) return q.examScore||0;
+  if(val===false) return 0;
+  const n=Number(val);
+  if(Number.isNaN(n)) return null;
+  return Math.max(0, Math.min(q.examScore||10, Math.round(n)));
+}
+// 试卷判分纯函数：供交卷判分与错题重做复用，保持判分口径一致
+function judgeExamQuestion(q, ans, selfEval){
+  if(q.autoJudge) return ans===q.answer||(q.type==='fill'&&ans&&checkFillAnswer(ans, q.answer).correct);
+  const sc=selfEvalScore(q, selfEval);
+  return sc!==null && sc>=(q.examScore||0) && sc>0; // 主观题需自评满分才算“正确”
+}
+window.judgeExamQuestion = judgeExamQuestion;
+
+function showQuizResult(){
+  const total=quiz.queue.length, c=quiz.correctCount, rate=Math.round(c/total*100);
+  $('#viewWrap').innerHTML = `<div class="quiz-shell"><div class="card result-card">
+    <div class="result-score">${rate}<small>分</small></div>
+    <div class="result-msg">${rate>=90?'太棒了，接近满分！':rate>=70?'不错，继续保持！':rate>=60?'及格啦，继续加油！':'别灰心，错题重刷巩固一下！'}</div>
+    <div class="result-detail"><div>答对 <b style="color:var(--success)">${c}</b></div><div>答错 <b style="color:var(--danger)">${total-c}</b></div><div>共 <b>${total}</b> 题</div></div>
+    <div class="btn-row" style="justify-content:center;margin-top:26px">
+      <button class="btn btn-primary" id="againSame">再刷一组</button>
+      <button class="btn btn-ghost" id="goWeak">错题重刷</button>
+      <button class="btn btn-outline" id="goHome">返回总览</button>
+    </div>
+  </div></div>`;
+  $('#againSame').addEventListener('click',()=>startQuiz(shuffle(quiz.queue),quiz.mode,quiz.title));
+  $('#goWeak').addEventListener('click',()=>navigate('weak'));
+  $('#goHome').addEventListener('click',()=>navigate('dashboard'));
+}
+
+/* ============================================================
+ * 视图 2：刷题模式（配置）
+ * ============================================================ */
+function renderPracticeSetup(){
+  const d = STORE.data;
+  $('#viewWrap').innerHTML = `<div class="page-head"><h2>刷题模式</h2><p>按顺序或随机练习题库中的题目，即时判分并查看解析</p></div>
+  <div class="card" style="max-width:720px">
+    <div class="field"><label>选择范围</label>
+      <select id="pChapter"><option value="all">全部章节</option>${CHAPTERS.map(c=>`<option value="${c.id}">第${c.id}章 ${c.name}（${d.questions.filter(q=>q.chapter===c.id).length}题）</option>`).join('')}</select>
+    </div>
+    <div class="field"><label>题型</label>
+      <div class="radio-group" id="pType"><div class="radio-pill checked" data-v="all">全部</div><div class="radio-pill" data-v="choice">选择题</div><div class="radio-pill" data-v="fill">填空题</div></div>
+    </div>
+    <div class="field"><label>出题顺序</label>
+      <div class="radio-group" id="pOrder"><div class="radio-pill checked" data-v="random">随机</div><div class="radio-pill" data-v="seq">顺序</div></div>
+    </div>
+    <div class="field"><label>题目数量</label>
+      <input type="number" id="pCount" value="${STORE.data.settings.practiceCount||10}" min="1" max="100">
+    </div>
+    <button class="btn btn-primary" id="pStart" style="margin-top:6px">开始刷题 →</button>
+  </div>`;
+  bindRadio('pType'); bindRadio('pOrder');
+  $('#pStart').addEventListener('click',()=>{
+    let qs=[...d.questions];
+    const ch=$('#pChapter').value, type=selectedRadio('pType'), order=selectedRadio('pOrder');
+    const cnt=Math.max(1,parseInt($('#pCount').value)||10);
+    if(ch!=='all') qs=qs.filter(q=>q.chapter==ch);
+    if(type!=='all') qs=qs.filter(q=>q.type===type);
+    if(order==='random') qs=shuffle(qs);
+    startQuiz(qs.slice(0,cnt),'practice','刷题模式');
+  });
+}
+function bindRadio(id){ $$('#'+id+' .radio-pill').forEach(p=>p.addEventListener('click',()=>{ $$('#'+id+' .radio-pill').forEach(x=>x.classList.remove('checked')); p.classList.add('checked'); })); }
+function selectedRadio(id){ const el=$('#'+id+' .radio-pill.checked'); return el?el.dataset.v:''; }
+
+/* ============================================================
+ * 视图 3：章节练习
+ * ============================================================ */
+function renderChapter(){
+  const s=calcStats();
+  $('#viewWrap').innerHTML = `<div class="page-head"><h2>章节练习</h2><p>按章节循序渐进，逐个知识点通关</p></div>
+  <div class="chapter-grid">${CHAPTERS.map(c=>{
+    const qs=STORE.data.questions.filter(q=>q.chapter===c.id);
+    const dn=qs.filter(q=>s_done(q.id)).length;
+    const pct=qs.length?Math.round(dn/qs.length*100):0;
+    return `<div class="chapter-card" data-ch="${c.id}" style="border-left-color:${['#4f46e5','#0ea5e9','#10b981','#f59e0b','#ec4899','#8b5cf6'][c.id-1]}">
+      <div class="ch-num">CHAPTER ${c.id}</div>
+      <h3>${esc(c.name)}</h3><p>${esc(c.desc)}</p>
+      <div class="ch-meta"><span>共 ${qs.length} 题 · 已做 ${dn} 题</span><span style="color:var(--primary);font-weight:700">${pct}%</span></div>
+      <div class="ch-bar"><div class="ch-bar-fill" style="width:${pct}%"></div></div>
+    </div>`;
+  }).join('')}</div>`;
+  $$('.chapter-card').forEach(c=>c.addEventListener('click',()=>{
+    const id=+c.dataset.ch;
+    const qs=STORE.data.questions.filter(q=>q.chapter===id);
+    if(!qs.length){ toast('该章节暂无题目','error'); return; }
+    modal('第'+id+'章 · '+chName(id),
+      `<p style="color:var(--muted);margin-bottom:16px">本章共 ${qs.length} 道题（选择 ${qs.filter(q=>q.type==='choice').length} · 填空 ${qs.filter(q=>q.type==='fill').length} · 解答 ${qs.filter(q=>q.type==='solve').length}）</p>
+       <div class="btn-row"><button class="btn btn-primary" id="chSeq">顺序练习</button><button class="btn btn-ghost" id="chRand">随机练习</button></div>`,
+      '', true);
+    $('#chSeq').addEventListener('click',()=>{closeModal();startQuiz(qs,'chapter','章节练习 · '+chName(id));});
+    $('#chRand').addEventListener('click',()=>{closeModal();startQuiz(shuffle(qs),'chapter','章节练习 · '+chName(id));});
+  }));
+}
+
+/* ============================================================
+ * 视图 4：错题本
+ * ============================================================ */
+function renderWrong(){
+  const d=STORE.data;
+  const ids=Object.keys(d.wrong);
+  let list=ids.map(id=>getQuestion(id)).filter(Boolean);
+  $('#viewWrap').innerHTML = `<div class="page-head"><h2>错题本</h2><p>共 ${list.length} 道错题，答对后自动移出</p></div>
+  <div class="filter-bar">
+    <select id="wChapter"><option value="all">全部章节</option>${CHAPTERS.map(c=>`<option value="${c.id}">第${c.id}章</option>`).join('')}</select>
+    <div class="spacer"></div>
+    <button class="btn btn-primary btn-sm" id="wRedo">重做全部错题</button>
+    <button class="btn btn-danger btn-sm" id="wClear">清空错题本</button>
+  </div>
+  <div id="wrongList"></div>`;
+  const drawList=(ch)=>{
+    let l=list.filter(q=>ch==='all'||q.chapter==ch);
+    const el=$('#wrongList');
+    if(!l.length){ el.innerHTML=`<div class="card"><div class="empty"><div class="empty-ico">✓</div><p>暂无错题，保持得很好！</p></div></div>`; return; }
+    el.innerHTML=`<div class="list">${l.map((q,i)=>`<div class="list-item">
+      <div class="li-num">${i+1}</div>
+      <div class="li-body"><div class="li-title">${mhtml(q.stem)}</div>
+        <div class="li-sub"><span class="tag ch">${esc(chName(q.chapter))}</span><span class="tag kp">${esc(kpName(q.kp))}</span>错 ${d.wrong[q.id].count} 次 · ${fmtTime(d.wrong[q.id].lastTs)}</div></div>
+      <button class="btn btn-outline btn-sm" data-redo="${q.id}">重做</button>
+      <button class="btn btn-danger btn-sm" data-del="${q.id}">移除</button>
+    </div>`).join('')}</div>`;
+    $$('[data-redo]').forEach(b=>b.addEventListener('click',()=>startQuiz([getQuestion(b.dataset.redo)],'wrong','错题重做')));
+    $$('[data-del]').forEach(b=>b.addEventListener('click',()=>{ delete d.wrong[b.dataset.del]; STORE.save(); updateBadges(); renderWrong(); toast('已移除','success'); }));
+  };
+  drawList('all');
+  $('#wChapter').addEventListener('change',e=>drawList(e.target.value));
+  $('#wRedo').addEventListener('click',()=>{ if(!list.length){toast('暂无错题','error');return;} startQuiz(shuffle(list),'wrong','错题重做'); });
+  $('#wClear').addEventListener('click',()=>{
+    if(!list.length){toast('错题本已空');return;}
+    modal('清空错题本','<p>确定清空全部错题记录吗？此操作不可撤销。</p>','<button class="btn btn-outline" data-close>取消</button><button class="btn btn-danger" id="confirmClear">确认清空</button>');
+    $('#confirmClear').addEventListener('click',()=>{ d.wrong={}; STORE.save(); updateBadges(); closeModal(); renderWrong(); toast('已清空','success'); });
+  });
+}
+
+/* ============================================================
+ * 视图 5：错题重刷（按知识点薄弱度排序）
+ * ============================================================ */
+function renderWeak(){
+  const weak=calcWeak();
+  const d=STORE.data;
+  $('#viewWrap').innerHTML = `<div class="page-head"><h2>错题重刷</h2><p>按知识点薄弱程度排序，优先攻克最薄弱的环节</p></div>
+  ${weak.length ? `
+  <div class="card" style="background:linear-gradient(135deg,#fef2f2,#fff);border-left:4px solid var(--danger)">
+    <div class="section-title"><span class="bar" style="background:var(--danger)"></span>薄弱度分析</div>
+    <p style="font-size:13px;color:var(--muted)">薄弱分综合了各知识点的错误率与错题堆积数量，分数越高越需要重点突破。</p>
+  </div>
+  <div class="btn-row" style="margin-bottom:18px">
+    <button class="btn btn-primary" id="weakTop3">重刷最薄弱 3 个知识点</button>
+    <button class="btn btn-ghost" id="weakAll">重刷全部薄弱题</button>
+  </div>
+  <div>${weak.map((w,i)=>{
+    const color=w.score>=60?'var(--danger)':w.score>=35?'var(--accent)':'var(--success)';
+    const level=w.score>=60?'高':w.score>=35?'中':'低';
+    const lvCls=w.score>=60?'level-high':w.score>=35?'level-mid':'level-low';
+    return `<div class="weak-item"><div class="weak-head">
+      <div class="weak-name">${i+1}. ${esc(w.name)} <span class="tag ch">${esc(chName(w.chapter))}</span></div>
+      <span class="weak-level ${lvCls}">薄弱度 ${level} · ${w.score}</span>
+    </div>
+    <div class="weak-bar"><div class="weak-bar-fill" style="width:${w.score}%;background:${color}"></div></div>
+    <div class="weak-stats"><span>正确率 ${w.total?Math.round(w.right/w.total*100):0}%</span><span>作答 ${w.total} 次</span><span>答对 ${w.right} 次</span><span>错题堆积 ${w.wrongRelated}</span></div>
+    <button class="btn btn-outline btn-sm" data-wk="${w.id}" style="margin-top:10px">只刷这个知识点</button>
+  </div>`;
+  }).join('')}</div>` : `<div class="card"><div class="empty"><div class="empty-ico">◎</div><p>还没有薄弱知识点数据<br>先去做题，系统会自动分析你的薄弱环节</p><button class="btn btn-primary" data-go="practice" style="margin-top:16px">去刷题</button></div></div>`}`;
+
+  const getQs=(kps)=>shuffle(d.questions.filter(q=>kps.includes(q.kp)));
+  const b3=$('#weakTop3'); if(b3) b3.addEventListener('click',()=>{
+    const qs=getQs(weak.slice(0,3).map(w=>w.id)); startQuiz(qs,'weak','错题重刷 · 薄弱Top3');
+  });
+  const ba=$('#weakAll'); if(ba) ba.addEventListener('click',()=>{
+    const qs=getQs(weak.map(w=>w.id)); startQuiz(qs,'weak','错题重刷 · 全部薄弱点');
+  });
+  $$('[data-wk]').forEach(b=>b.addEventListener('click',()=>{
+    const qs=getQs([b.dataset.wk]); startQuiz(qs,'weak','错题重刷 · '+kpName(b.dataset.wk));
+  }));
+  $$('[data-go]').forEach(b=>b.addEventListener('click',()=>navigate(b.dataset.go)));
+}
+
+/* ============================================================
+ * 视图 6：知识点总结
+ * ============================================================ */
+function renderKnowledge(){
+  const d=STORE.data;
+  $('#viewWrap').innerHTML = `<div class="page-head"><h2>知识点总结</h2><p>六大章节 ${KNOWLEDGE_POINTS.length} 个核心知识点，含要点、易错提示与掌握度</p></div>
+  ${CHAPTERS.map(c=>{
+    const kps=KNOWLEDGE_POINTS.filter(k=>k.chapter===c.id);
+    return `<div style="margin-bottom:26px"><h3 class="section-title"><span class="bar"></span>第${c.id}章 ${esc(c.name)}</h3>
+    <div class="kp-grid">${kps.map(k=>{
+      const m=d.mastery[k.id]||{right:0,total:0};
+      const pct=m.total?Math.round(m.right/m.total*100):0;
+      return `<div class="kp-card">
+        <h4>${esc(k.name)} <span class="tag kp">${pct?pct+'%':'未练'}</span></h4>
+        <div class="kp-summary">${mhtml(k.summary)}</div>
+        <div class="kp-content">${mhtml(k.content)}</div>
+        <div class="kp-key">🔑 关键：${mhtml(k.key)}</div>
+        <div class="kp-mistake">⚠ 易错：${mhtml(k.mistake)}</div>
+        <div class="kp-mastery"><span>掌握度</span><div class="progress-bar"><div class="progress-fill" style="width:${pct}%;background:${pct>=70?'var(--success)':pct>=40?'var(--accent)':'var(--danger)'}"></div></div><span>${m.right}/${m.total}</span></div>
+      </div>`;
+    }).join('')}</div></div>`;
+  }).join('')}`;
+}
+
+/* ============================================================
+ * 视图 7：背知识点（翻转卡片）
+ * ============================================================ */
+let reciteIdx=0, reciteFlipped=false;
+function renderRecite(){
+  const list=KNOWLEDGE_POINTS;
+  if(reciteIdx>=list.length) reciteIdx=0;
+  const k=list[reciteIdx], d=STORE.data;
+  const known=d.recite[k.id]==='known';
+  $('#viewWrap').innerHTML = `<div class="page-head"><h2>背知识点</h2><p>点击卡片翻转查看详细内容，适合快速记忆核心考点</p></div>
+  <div class="recite-wrap">
+    <div class="flashcard ${reciteFlipped?'flipped':''}" id="flashcard">
+      <div class="fc-chapter">第${k.chapter}章 · ${esc(chName(k.chapter))}</div>
+      <div class="fc-name">${mhtml(k.name)}</div>
+      <div class="fc-summary">${mhtml(k.summary)}</div>
+      <div class="fc-detail">
+        <p style="margin-bottom:12px">${mhtml(k.content)}</p>
+        <p style="margin-bottom:8px;color:#92400e;background:#fffbeb;padding:10px;border-radius:7px">🔑 ${mhtml(k.key)}</p>
+        <p style="color:#991b1b;background:#fef2f2;padding:10px;border-radius:7px">⚠ ${mhtml(k.mistake)}</p>
+      </div>
+      <div class="fc-hint">${reciteFlipped?'点击翻回正面':'点击卡片翻转查看答案 ↓'}</div>
+    </div>
+    <div class="recite-nav">
+      <button class="btn btn-outline" id="rcPrev">← 上一个</button>
+      <span class="recite-counter">${reciteIdx+1} / ${list.length} ${known?'· <span style="color:var(--success)">已掌握</span>':''}</span>
+      <button class="btn btn-outline" id="rcNext">下一个 →</button>
+    </div>
+    <div class="btn-row" style="justify-content:center;margin-top:20px">
+      <button class="btn ${known?'btn-success':'btn-outline'}" id="rcKnow">${known?'✓ 已掌握':'标记已掌握'}</button>
+      <button class="btn btn-outline" id="rcUnknown">${d.recite[k.id]==='unknown'?'✕ 未掌握':'标记为未掌握'}</button>
+    </div>
+    <div style="margin-top:24px;font-size:13px;color:var(--muted)">
+      已掌握 ${Object.values(d.recite).filter(v=>v==='known').length} / ${list.length} 个知识点
+      <div class="progress-bar" style="margin-top:8px"><div class="progress-fill" style="width:${Math.round(Object.values(d.recite).filter(v=>v==='known').length/list.length*100)}%"></div></div>
+    </div>
+  </div>`;
+  $('#flashcard').addEventListener('click',()=>{ reciteFlipped=!reciteFlipped; renderRecite(); });
+  $('#rcPrev').addEventListener('click',()=>{ reciteIdx=(reciteIdx-1+list.length)%list.length; reciteFlipped=false; renderRecite(); });
+  $('#rcNext').addEventListener('click',()=>{ reciteIdx=(reciteIdx+1)%list.length; reciteFlipped=false; renderRecite(); });
+  $('#rcKnow').addEventListener('click',()=>{ d.recite[k.id]='known'; STORE.save(); renderRecite(); toast('已标记为掌握','success'); });
+  $('#rcUnknown').addEventListener('click',()=>{ d.recite[k.id]='unknown'; STORE.save(); renderRecite(); });
+}
+
+/* ============================================================
+ * 视图 8：随机组卷 + 自动判分
+ * ============================================================ */
+/* ============================================================
+ * 视图 8：随机组卷 + 判分（贴合浙江专升本高数真题结构）
+ * ============================================================ */
+// 真题结构：满分150分 / 26题。单选5×4=20，填空10×4=40，计算8(前4×7+后4×8)=60，综合3×10=30
+const EXAM_SECTIONS = [
+  { key:'choice', name:'单选题', count:5,  type:'choice', per:4 },
+  { key:'fill',   name:'填空题', count:10, type:'fill',   per:4 },
+  { key:'calc',   name:'计算题', count:8,  type:'solve',  per:null },
+  { key:'comp',   name:'综合题', count:3,  type:'solve',  per:10 }
+];
+// 各章分值权重（据2026真题各章总分占比：函数极限31、微分51、积分35、微分方程11、级数14、向量8）
+const EXAM_CH_WEIGHT = {1:31, 2:51, 3:35, 4:11, 5:14, 6:8};
+// 难度配额权重：易:中:难 = 2:5:3；综合题不设基础档、偏难
+const EXAM_DIFF_WEIGHT = {
+  choice:{1:2,2:5,3:3}, fill:{1:2,2:5,3:3},
+  calc:{1:2,2:5,3:3},   comp:{1:0,2:3,3:7}
+};
+let exam=null, examMode='real';
+/* ---------- 作答进度自动保存与草稿恢复 ---------- */
+let draftTimer=null, autosaveTipEl=null, autosaveTipTimer=null, lastAutoSaveTipAt=0;
+function hasExamWork(ex){
+  if(!ex) return false;
+  const ans=ex.answers||{};
+  if(Object.keys(ans).some(k=>{ const v=ans[k]; return v!==undefined && v!==null && String(v).trim()!==''; })) return true;
+  if(Object.keys(ex.selfEval||{}).length) return true;
+  if(Object.keys(ex.revealed||{}).some(k=>ex.revealed[k])) return true;
+  return false;
+}
+function showAutoSaveTip(){
+  const t=Date.now();
+  if(t-lastAutoSaveTipAt<5000) return; // 节流，避免每次输入都提示
+  lastAutoSaveTipAt=t;
+  if(!autosaveTipEl){
+    autosaveTipEl=document.createElement('div');
+    autosaveTipEl.className='autosave-tip';
+    autosaveTipEl.textContent='已自动保存';
+    document.body.appendChild(autosaveTipEl);
+  }
+  autosaveTipEl.classList.add('show');
+  if(autosaveTipTimer) clearTimeout(autosaveTipTimer);
+  autosaveTipTimer=setTimeout(()=>{ autosaveTipTimer=null; if(autosaveTipEl) autosaveTipEl.classList.remove('show'); }, 1400);
+}
+// 输入/选择时防抖保存（500ms），避免频繁写 localStorage
+function scheduleDraftSave(){
+  if(!exam || exam.submitted || !window.ExamDraft) return;
+  if(draftTimer) clearTimeout(draftTimer);
+  draftTimer=setTimeout(()=>{ draftTimer=null; flushDraftSave(); }, 500);
+}
+// 同步落盘：供防抖到期、切后台、离开页面、路由跳转时调用
+function flushDraftSave(opts){
+  if(draftTimer){ clearTimeout(draftTimer); draftTimer=null; }
+  if(!exam || exam.submitted || !window.ExamDraft) return { ok:false };
+  if(currentView!=='exam') return { ok:false };
+  if(!exam.questions || !exam.questions.length) return { ok:false };
+  const r=window.ExamDraft.saveSync(exam, { title: exam._paperTitle });
+  if(r.ok && !r.skipped && !(opts && opts.silent)) showAutoSaveTip();
+  return r;
+}
+function markExamQuestion(el){
+  if(!exam || !el || !el.closest) return;
+  const box=el.closest('.exam-q');
+  if(!box) return;
+  const n=+box.dataset.eq;
+  if(!Number.isNaN(n)) exam.currentIndex=n;
+}
+function draftProgress(d){
+  const total=(d.questions||[]).length;
+  const filled=Object.keys(d.answers||{}).filter(k=>{ const v=d.answers[k]; return v!==undefined && v!==null && String(v).trim()!==''; }).length;
+  return { filled, total };
+}
+// 恢复草稿：还原题目顺序、已填答案、当前题号与草稿纸快照（不自动提交）
+function resumeDraft(draft){
+  if(!draft || !Array.isArray(draft.questions) || !draft.questions.length){ toast('草稿数据不完整，无法恢复','error'); return false; }
+  if(draft.scratchpad && window.Scratchpad && window.Scratchpad.restoreSnapshot){
+    try{ window.Scratchpad.restoreSnapshot(draft.scratchpad); }catch(e){}
+  }
+  exam={
+    questions:draft.questions.map(q=>Object.assign({},q)),
+    answers:Object.assign({},draft.answers||{}),
+    selfEval:Object.assign({},draft.selfEval||{}),
+    revealed:Object.assign({},draft.revealed||{}),
+    mode:draft.mode||'real',
+    full:draft.full||draft.questions.reduce((s,q)=>s+(q.examScore||0),0),
+    submitted:false,
+    paperId:draft.paperId||null,
+    startedAt:draft.startedAt||now(),
+    currentIndex:draft.currentIndex||0,
+    _draftKey:draft.key,
+    _paperTitle:draft.title,
+    paperSavePromise:Promise.resolve()
+  };
+  examMode=exam.mode;
+  currentView='exam';
+  $$('.nav-item').forEach(n=>n.classList.toggle('active',n.dataset.view==='exam'));
+  $('#topbarTitle').textContent=VIEW_TITLES.exam;
+  $('#sidebar').classList.remove('open');
+  renderExam();
+  window.scrollTo(0,0);
+  const idx=exam.currentIndex||0;
+  if(idx>0) setTimeout(()=>{ const el=document.querySelector('.exam-q[data-eq="'+idx+'"]'); if(el && el.scrollIntoView) el.scrollIntoView({behavior:'smooth',block:'center'}); }, 60);
+  flushDraftSave({silent:true});
+  toast('已恢复上次作答进度','success');
+  return true;
+}
+window.resumeExamDraft = resumeDraft;
+
+function showDraftResumeModal(draft, onFresh){
+  if(!draft) return;
+  const p=draftProgress(draft);
+  modal('恢复未完成的作答',
+    `<p style="font-size:14px;line-height:1.9">检测到未完成的作答，是否继续上次作答？</p>
+     <div style="background:var(--bg);border-radius:9px;padding:10px 12px;font-size:13px;color:var(--muted);line-height:1.8">
+       <div><b style="color:var(--text)">${esc(draft.title||'未命名试卷')}</b></div>
+       <div>已作答 ${p.filled} / ${p.total} 题 · 最近更新 ${fmtTime(draft.updatedAt)}</div>
+     </div>`,
+    `<button class="btn btn-outline" id="draftGiveUp">放弃草稿重新开始</button><button class="btn btn-primary" id="draftResumeGo">继续作答</button>`);
+  $('#draftResumeGo').addEventListener('click',()=>{ closeModal(); resumeDraft(draft); });
+  $('#draftGiveUp').addEventListener('click',()=>{
+    closeModal();
+    if(window.ExamDraft) window.ExamDraft.remove(draft.key);
+    toast('已放弃草稿','success');
+    if(typeof onFresh==='function') onFresh();
+    else if(currentView!=='exam') navigate('exam');
+    else renderExamSetup();
+  });
+}
+
+// 最大余数法：按权重把 total 个名额整数分配给各章
+function largestRemainder(total, weights){
+  const keys=Object.keys(weights).filter(k=>weights[k]>0);
+  const sum=keys.reduce((s,k)=>s+weights[k],0);
+  if(!sum||total<=0) return {};
+  const raw=keys.map(k=>({k,exact:total*weights[k]/sum}));
+  const res={};
+  raw.forEach(x=>res[x.k]=Math.floor(x.exact));
+  let left=total-raw.reduce((s,x)=>s+Math.floor(x.exact),0);
+  raw.sort((a,b)=>(b.exact-Math.floor(b.exact))-(a.exact-Math.floor(a.exact)));
+  for(let i=0;i<left;i++) res[raw[i%raw.length].k]++;
+  return res;
+}
+// 按难度权重无放回抽取 n 题
+function pickWeighted(pool,n,secKey){
+  const dw=EXAM_DIFF_WEIGHT[secKey]||{1:2,2:5,3:3};
+  const items=pool.map(q=>({q,w:dw[q.difficulty]||1}));
+  const picked=[];
+  for(let i=0;i<n&&items.length;i++){
+    const sum=items.reduce((s,x)=>s+x.w,0);
+    let r=Math.random()*sum, idx=items.length-1;
+    for(let j=0;j<items.length;j++){ r-=items[j].w; if(r<=0){idx=j;break;} }
+    picked.push(items[idx].q); items.splice(idx,1);
+  }
+  return picked;
+}
+// 按「章节 × 难度」二维配额矩阵抽一类题，同时贴合章节分值占比与难度比
+function pickSection(pool,count,secKey){
+  const dw=EXAM_DIFF_WEIGHT[secKey]||{1:2,2:5,3:3};
+  const chQ=largestRemainder(count,EXAM_CH_WEIGHT);   // 各章应抽数量
+  const dQ=largestRemainder(count,dw);                // 各难度应抽数量
+  // 构造 (章,难度) 目标矩阵，用最大余数法把 count 分配到各格
+  const cells=[];
+  Object.keys(chQ).forEach(ch=>Object.keys(dQ).forEach(d=>{
+    const exact=chQ[ch]*dQ[d]/count;
+    cells.push({ch:+ch,d:+d,exact,base:Math.floor(exact)});
+  }));
+  const quota={}; let assigned=0;
+  cells.forEach(c=>{quota[c.ch+'_'+c.d]=c.base;assigned+=c.base;});
+  const byRem=cells.slice().sort((a,b)=>(b.exact-b.base)-(a.exact-a.base));
+  let left=count-assigned;
+  for(let i=0;i<left;i++){const c=byRem[i%byRem.length];quota[c.ch+'_'+c.d]++;}
+  // 第一遍：按矩阵格子抽题
+  const out=[],used=new Set();
+  cells.forEach(c=>{
+    const need=quota[c.ch+'_'+c.d]; if(!need)return;
+    shuffle(pool.filter(q=>q.chapter===c.ch&&q.difficulty===c.d&&!used.has(q.id)))
+      .slice(0,need).forEach(q=>{used.add(q.id);out.push(q);});
+  });
+  // 补缺：某格题库不足时，先补难度档、再补章节，均不超总量
+  Object.keys(dQ).forEach(d=>{
+    const need=Math.min(dQ[d]-out.filter(q=>q.difficulty===+d).length,count-out.length);
+    if(need>0) shuffle(pool.filter(q=>q.difficulty===+d&&!used.has(q.id)))
+      .slice(0,need).forEach(q=>{used.add(q.id);out.push(q);});
+  });
+  Object.keys(chQ).forEach(ch=>{
+    const need=Math.min(chQ[ch]-out.filter(q=>q.chapter===+ch).length,count-out.length);
+    if(need>0) shuffle(pool.filter(q=>q.chapter===+ch&&!used.has(q.id)))
+      .slice(0,need).forEach(q=>{used.add(q.id);out.push(q);});
+  });
+  // 兜底
+  if(out.length<count) shuffle(pool.filter(q=>!used.has(q.id)))
+    .slice(0,count-out.length).forEach(q=>{used.add(q.id);out.push(q);});
+  return out;
+}
+function buildRealExam(){
+  const pool=[...STORE.data.questions], used=new Set(), qs=[];
+  EXAM_SECTIONS.forEach(sec=>{
+    const cand=pool.filter(q=>q.type===sec.type&&!used.has(q.id));
+    pickSection(cand,sec.count,sec.key).forEach((q,i)=>{
+      used.add(q.id);
+      const score=sec.key==='calc'?(i<4?7:8):sec.per;
+      qs.push({...q,examScore:score,examSection:sec.name,autoJudge:sec.type!=='solve'});
+    });
+  });
+  return qs;
+}
+function buildCustomExam(cfg){
+  const pool=[...STORE.data.questions], used=new Set(), qs=[];
+  const defs=[
+    {key:'choice',name:'单选题',type:'choice',count:cfg.choice,per:4},
+    {key:'fill',name:'填空题',type:'fill',count:cfg.fill,per:4},
+    {key:'calc',name:'计算题',type:'solve',count:cfg.calc,per:7},
+    {key:'comp',name:'综合题',type:'solve',count:cfg.comp,per:10}
+  ];
+  defs.forEach(sec=>{
+    if(!sec.count)return;
+    let cand=pool.filter(q=>q.type===sec.type&&!used.has(q.id));
+    if(cfg.ch!=='all') cand=cand.filter(q=>q.chapter===+cfg.ch);
+    if(cfg.diff!=='all') cand=cand.filter(q=>q.difficulty===+cfg.diff);
+    pickWeighted(cand,sec.count,sec.key).forEach(q=>{
+      used.add(q.id);
+      qs.push({...q,examScore:sec.per,examSection:sec.name,autoJudge:sec.type!=='solve'});
+    });
+  });
+  return qs;
+}
+function renderExamSetup(){
+  const d=STORE.data, isReal=examMode==='real';
+  // 检测未完成草稿：在组卷页展示继续/放弃入口（不打断当前操作）
+  const dLatest = window.ExamDraft ? (window.ExamDraft.list()[0] || null) : null;
+  const dProg = dLatest ? draftProgress(dLatest) : null;
+  const draftBanner = dLatest ? `<div class="card draft-banner" style="max-width:860px;border-left:4px solid var(--primary)">
+    <div style="flex:1;min-width:0">
+      <div style="font-weight:700;margin-bottom:4px">检测到未完成的作答，是否继续上次作答？</div>
+      <div style="font-size:12.5px;color:var(--muted)">${esc(dLatest.title||'未命名试卷')} · 已作答 ${dProg.filled}/${dProg.total} 题 · 更新于 ${fmtTime(dLatest.updatedAt)}</div>
+    </div>
+    <div class="btn-row" style="margin:0;flex:none">
+      <button class="btn btn-primary btn-sm" id="draftBannerResume">继续作答</button>
+      <button class="btn btn-outline btn-sm" id="draftBannerDiscard">放弃草稿重新开始</button>
+    </div>
+  </div>` : '';
+  $('#viewWrap').innerHTML = `<div class="page-head"><h2>随机组卷</h2><p>按浙江专升本高等数学真题结构组卷，满分150分，交卷后自动判分</p></div>
+  ${draftBanner}
+  <div class="card" style="max-width:860px">
+    <div class="radio-group" style="margin-bottom:20px" id="eMode">
+      <div class="radio-pill ${isReal?'checked':''}" data-v="real">真题模式（推荐）</div>
+      <div class="radio-pill ${!isReal?'checked':''}" data-v="custom">自由组卷</div>
+    </div>
+    ${isReal ? `
+    <div style="background:var(--bg);border-radius:10px;padding:16px;margin-bottom:18px">
+      <h3 class="section-title" style="margin-top:0"><span class="bar"></span>浙江专升本高数 · 标准试卷结构</h3>
+      <table style="width:100%;border-collapse:collapse;font-size:13px">
+        <thead><tr style="color:var(--muted);text-align:left"><th>题型</th><th>题量</th><th>单题分值</th><th>小计</th></tr></thead>
+        <tbody>
+          <tr><td>单选题</td><td>5 题</td><td>4 分</td><td><b>20 分</b></td></tr>
+          <tr><td>填空题</td><td>10 题</td><td>4 分</td><td><b>40 分</b></td></tr>
+          <tr><td>计算题</td><td>8 题</td><td>前4题7分 · 后4题8分</td><td><b>60 分</b></td></tr>
+          <tr><td>综合题</td><td>3 题</td><td>10 分</td><td><b>30 分</b></td></tr>
+          <tr style="border-top:2px solid var(--border);font-weight:700"><td>合计</td><td>26 题</td><td>—</td><td style="color:var(--primary)">150 分</td></tr>
+        </tbody>
+      </table>
+      <p style="font-size:12px;color:var(--muted);margin:12px 0 0">章节配比：函数极限连续约21% · 微分34% · 积分23% · 级数9% · 微分方程7% · 向量6%；难度比 易:中:难 ≈ 2:5:3。客观题60分自动判分，主观题90分对照答案自评。</p>
+    </div>
+    <div class="btn-row" style="margin-top:4px">
+      <button class="btn btn-primary" id="eStart">生成真题试卷 →</button>
+      <button class="btn btn-outline" id="eStartAI">✦ AI 组卷</button>
+    </div>
+    <p class="set-hint" style="margin-top:10px">AI 组卷：按真题标准结构（26 题 / 150 分）调用「设置 → AI 接口配置」中的接口智能出题，生成一整套可作答的试卷。</p>
+    ` : `
+    <div class="exam-config">
+      <div class="field"><label>单选题（每题4分）</label><input type="number" id="eChoice" value="5" min="0" max="20"></div>
+      <div class="field"><label>填空题（每题4分）</label><input type="number" id="eFill" value="10" min="0" max="20"></div>
+      <div class="field"><label>计算题（每题7分）</label><input type="number" id="eCalc" value="4" min="0" max="15"></div>
+      <div class="field"><label>综合题（每题10分）</label><input type="number" id="eComp" value="2" min="0" max="10"></div>
+    </div>
+    <div class="exam-config" style="margin-top:12px">
+      <div class="field"><label>章节范围</label><select id="eChapter"><option value="all">全部章节</option>${CHAPTERS.map(c=>`<option value="${c.id}">第${c.id}章</option>`).join('')}</select></div>
+      <div class="field"><label>难度</label><select id="eDiff"><option value="all">不限</option><option value="1">基础</option><option value="2">中等</option><option value="3">较难</option></select></div>
+    </div>
+    <div class="btn-row" style="margin-top:16px">
+      <button class="btn btn-primary" id="eStart">生成试卷 →</button>
+      <button class="btn btn-outline" id="eStartAI">✦ AI 组卷</button>
+    </div>
+    <p class="set-hint" style="margin-top:10px">AI 组卷：按真题标准结构（26 题 / 150 分）调用「设置 → AI 接口配置」中的接口智能出题。</p>
+    `}
+    ${d.examHistory.length?`<div style="margin-top:24px"><h3 class="section-title"><span class="bar"></span>历史成绩</h3><div class="list">${d.examHistory.slice(0,5).map(h=>`<div class="list-item"><div class="li-num">${h.score}</div><div class="li-body"><div class="li-title">得分 ${h.score}/${h.full||100} 分 · ${h.right}/${h.total} 题正确</div><div class="li-sub">${fmtTime(h.ts)}</div></div></div>`).join('')}</div></div>`:''}
+  </div>`;
+  $('#eMode').addEventListener('click',e=>{
+    const p=e.target.closest('.radio-pill'); if(!p)return;
+    examMode=p.dataset.v; renderExamSetup();
+  });
+  if(dLatest){
+    $('#draftBannerResume').addEventListener('click',()=>{ resumeDraft(dLatest); });
+    $('#draftBannerDiscard').addEventListener('click',()=>{
+      if(!confirm('确定放弃未完成的作答草稿吗？此操作不可恢复。')) return;
+      if(window.ExamDraft) window.ExamDraft.remove(dLatest.key);
+      toast('已放弃草稿','success');
+      renderExamSetup();
+    });
+  }
+  $('#eStart').addEventListener('click',()=>{
+    // 开始新试卷前，若内存里还有未提交的旧试卷先落盘，避免丢失
+    if(exam && !exam.submitted && exam.questions && exam.questions.length) flushDraftSave({silent:true});
+    let qs;
+    if(examMode==='real') qs=buildRealExam();
+    else{
+      const cfg={choice:parseInt($('#eChoice').value)||0,fill:parseInt($('#eFill').value)||0,calc:parseInt($('#eCalc').value)||0,comp:parseInt($('#eComp').value)||0,ch:$('#eChapter').value,diff:$('#eDiff').value};
+      if(cfg.choice+cfg.fill+cfg.calc+cfg.comp===0){toast('请至少选择一道题','error');return;}
+      qs=buildCustomExam(cfg);
+    }
+    if(!qs.length){toast('没有符合条件的题目','error');return;}
+    exam={questions:qs,answers:{},selfEval:{},revealed:{},mode:examMode,full:qs.reduce((s,q)=>s+q.examScore,0),submitted:false,paperId:null,startedAt:now(),currentIndex:0,_draftKey:null,_paperTitle:null};
+    // 自动保存试卷快照：组卷成功即写入，即使未作答也会出现在「试卷历史」
+    exam.paperSavePromise = window.HistoryModule
+      ? window.HistoryModule.savePaper(qs, examMode).then(p=>{ exam.paperId=p.id; exam._paperTitle=p.title; flushDraftSave({silent:true}); return p; })
+        .catch(()=>toast('试卷快照保存失败，作答记录可能无法归档','error'))
+      : Promise.resolve();
+    renderExam();
+    flushDraftSave({silent:true}); // 进入答题即建立 in_progress 草稿（pending key，paperId 就绪后迁移）
+  });
+  $('#eStartAI').addEventListener('click',startAIExam);
+}
+/* 通用：调用已配置的 OpenAI 兼容接口并解析 JSON 数组 */
+async function callAIJSON(prompt, sys){
+  const st=STORE.data.settings;
+  const base=String(st.apiBaseUrl||'').trim().replace(/\/+$/,'');
+  if(!base||!st.apiKey) throw new Error('请先在「设置 → AI 接口配置」中填写接口地址与 API Key');
+  const model=String(st.apiModel||'').trim()||'gpt-4o-mini';
+  const res=await fetch(base+'/chat/completions',{
+    method:'POST',
+    headers:{'Content-Type':'application/json','Authorization':'Bearer '+st.apiKey},
+    body:JSON.stringify({model,temperature:0.7,messages:[{role:'system',content:sys},{role:'user',content:prompt}]})
+  });
+  if(!res.ok) throw new Error('HTTP '+res.status);
+  const json=await res.json();
+  const content=json&&json.choices&&json.choices[0]&&json.choices[0].message&&json.choices[0].message.content;
+  if(!content) throw new Error('返回内容为空');
+  let text=String(content).trim().replace(/^```(?:json)?\s*/i,'').replace(/```\s*$/,'').trim();
+  const s=text.indexOf('['), e=text.lastIndexOf(']');
+  if(s>=0&&e>s) text=text.slice(s,e+1);
+  try{ return JSON.parse(text); }
+  catch(err){ throw new Error('返回内容不是有效 JSON'); }
+}
+/* AI 组卷：按真题标准结构用 AI 接口生成整套试卷 */
+async function generateExamViaAPI(){
+  const sys='你是浙江专升本高等数学命题专家。只输出 JSON 数组，不要输出解释或 Markdown 代码块。所有数学表达式使用纯文本 Unicode 数学符号，禁止输出任何 LaTeX 命令。';
+  const prompt=`请按浙江专升本高等数学真题结构组一套完整试卷，共 26 题：
+- 单选题 5 题（每题 4 分）
+- 填空题 10 题（每题 4 分）
+- 计算题 8 题（每题 7~8 分）
+- 综合题 3 题（每题 10 分）
+覆盖章节：第1章函数极限连续、第2章导数与微分、第3章积分及其应用、第4章微分方程、第5章无穷级数、第6章向量代数与空间解析几何。
+每题一个 JSON 对象，字段：type（choice/fill/solve 之一）、section（单选题/填空题/计算题/综合题 之一）、stem（题干）、options（选择题为 4 个选项的字符串数组，不要带 A./B./C./D. 前缀；非选择题为 null）、answer（选择题填 A/B/C/D；填空题填最终答案；解答题填答案要点）、analysis（详细解析，解答题给出关键步骤）、chapter（1-6 的整数）、difficulty（1-3 的整数）。
+排版要求：数学式用纯文本 Unicode（如 f(x)、x²、√(x+1)、π、lim(x→0)、a/b、∫、≤、≥、∞），不要使用 LaTeX（禁止反斜杠命令、$、\\( \\) 等标记）。要求中文出题、数学内容正确。只输出 JSON 数组。`;
+  const arr=await callAIJSON(prompt, sys);
+  if(!Array.isArray(arr)||!arr.length) throw new Error('未返回题目');
+  const stripPrefix=s=>String(s||'').replace(/^[A-Da-d][.．、:：]\s*/,'').trim();
+  const max={choice:5,fill:10,calc:8,comp:3};
+  const counts={choice:0,fill:0,calc:0,comp:0};
+  const qs=[];
+  arr.forEach((q,idx)=>{
+    if(!q || !q.stem || !q.answer) return;
+    const type=['choice','fill','solve'].includes(q.type)?q.type:'fill';
+    let sec=q.section;
+    if(type==='choice') sec='单选题';
+    else if(type==='fill') sec='填空题';
+    else if(!['计算题','综合题'].includes(sec)) sec=counts.calc<max.calc?'计算题':'综合题';
+    const key=sec==='单选题'?'choice':sec==='填空题'?'fill':sec==='计算题'?'calc':'comp';
+    if(counts[key]>=max[key]) return;
+    let options=null;
+    if(type==='choice'){
+      options=Array.isArray(q.options)?q.options.map(o=>stripPrefix(String(o))).filter(Boolean).slice(0,4):null;
+      if(!options||options.length<2) return;
+    }
+    counts[key]++;
+    const chapter=Math.min(6,Math.max(1,+q.chapter||1));
+    let score=4;
+    if(sec==='计算题') score=counts.calc<=4?7:8;
+    else if(sec==='综合题') score=10;
+    const kp=(KNOWLEDGE_POINTS.find(k=>k.chapter===chapter)||KNOWLEDGE_POINTS[0]).id;
+    qs.push({
+      id:'aiex'+now()+'_'+idx,
+      chapter, type, kp,
+      difficulty:Math.min(3,Math.max(1,+q.difficulty||2)),
+      stem:String(q.stem),
+      options,
+      answer:String(q.answer).trim(),
+      analysis:String(q.analysis||'暂无解析'),
+      examScore:score, examSection:sec, autoJudge:type!=='solve'
+    });
+  });
+  if(qs.length<5) throw new Error('生成的有效题目过少，请重试');
+  return qs;
+}
+async function startAIExam(){
+  const st=STORE.data.settings;
+  if(!(st.apiKey&&st.apiBaseUrl)){ toast('请先在「设置 → AI 接口配置」中填写 API Base URL 与 API Key','error'); return; }
+  const btn=$('#eStartAI');
+  if(btn){ btn.disabled=true; btn.textContent='AI 正在组卷…'; }
+  try{
+    const qs=await generateExamViaAPI();
+    exam={questions:qs,answers:{},selfEval:{},revealed:{},mode:'ai',full:qs.reduce((s,q)=>s+q.examScore,0),submitted:false,paperId:null,startedAt:now(),currentIndex:0,_draftKey:null,_paperTitle:null};
+    exam.paperSavePromise = window.HistoryModule
+      ? window.HistoryModule.savePaper(qs, 'ai').then(p=>{ exam.paperId=p.id; exam._paperTitle=p.title; flushDraftSave({silent:true}); return p; })
+        .catch(()=>toast('试卷快照保存失败，作答记录可能无法归档','error'))
+      : Promise.resolve();
+    renderExam();
+    flushDraftSave({silent:true});
+    toast('AI 组卷完成，共 '+qs.length+' 题','success');
+  }catch(e){
+    toast('AI 组卷失败：'+(e&&e.message?e.message:'请检查接口配置'),'error');
+    if(btn){ btn.disabled=false; btn.textContent='✦ AI 组卷'; }
+  }
+}
+function renderExam(){
+  const q=exam.questions;
+  const secNames=['单选题','填空题','计算题','综合题'];
+  const secCn=['一','二','三','四'];
+  const scoreOf=sec=>sec==='计算题'?'(前4题每题7分，后4题每题8分)':sec==='综合题'?'(每题10分)':'(每题4分)';
+  $('#viewWrap').innerHTML = `<div class="page-head"><h2>试卷答题中</h2><p>共 ${q.length} 题，满分 ${exam.full} 分${exam.mode==='real'?'（浙江专升本高数标准卷）':exam.mode==='ai'?'（AI 智能组卷）':''} · 客观题自动判分，计算/综合题对照答案按步骤自评</p></div>
+  <div class="exam-toolbar">
+    <button class="btn btn-outline btn-sm" id="eExportPdf">⬇ 导出 PDF（打印）</button>
+    <button class="btn btn-outline btn-sm" id="eExportWord">⬇ 导出 Word</button>
+    <span class="exam-toolbar-tip">导出空白试卷（含题目与答题区，不含答案）</span>
+  </div>
+  <div class="exam-paper">
+    ${secNames.map(sec=>{
+      const list=q.map((item,i)=>({item,i})).filter(x=>x.item.examSection===sec);
+      if(!list.length) return '';
+      const sub=list.reduce((s,x)=>s+x.item.examScore,0);
+      return `<div class="exam-section"><h3 class="exam-section-title">${secCn[secNames.indexOf(sec)]}、${sec} <span style="font-size:12px;color:var(--muted);font-weight:400">共 ${list.length} 题 · ${sub} 分 ${scoreOf(sec)}</span></h3>
+        ${list.map(({item,i})=>renderExamQ(item,i)).join('')}
+      </div>`;
+    }).join('')}
+    <div style="margin-top:20px;text-align:center"><button class="btn btn-success" id="eSubmit" style="padding:12px 40px">交卷并判分</button></div>
+  </div>`;
+  bindExamEvents();
+}
+function renderExamQ(item,i){
+  const ans=exam.answers[item.id];
+  let body='';
+  if(item.type==='choice'){
+    body=`<div class="q-options">${item.options.map((o,j)=>`<div class="q-option ${ans==='ABCD'[j]?'selected':''}" data-q="${item.id}" data-key="${'ABCD'[j]}"><span class="key">${'ABCD'[j]}</span><span>${mhtml(o)}</span></div>`).join('')}</div>`;
+  }else if(item.type==='fill'){
+    body=`<input type="text" class="fill-input" data-fill="${item.id}" placeholder="输入答案" value="${ans?esc(ans):''}">`;
+  }else{
+    body=`<textarea class="essay-input" data-essay="${item.id}" placeholder="在此书写你的解题过程（自评参考，不计入自动判分）">${ans?esc(ans):''}</textarea>
+      <button class="btn btn-outline btn-sm" data-reveal="${item.id}">${exam.revealed[item.id]?'收起参考答案':'查看参考答案'}</button>
+      ${exam.revealed[item.id]?`<div class="ref-answer">
+        <div><b>参考答案：</b>${mhtml(item.answer)}</div>
+        <div style="margin-top:6px;color:var(--muted)"><b>解析：</b>${mhtml(item.analysis||'暂无解析')}</div>
+        <div class="self-eval" style="margin-top:10px">
+          <div style="font-size:12px;color:var(--muted);margin-bottom:6px">自评得分（0~${item.examScore} 分，按步骤给分）：${exam.selfEval[item.id]!==undefined?'<b style="color:var(--primary)">已评 '+Math.max(0,Math.min(item.examScore, selfEvalScore(item, exam.selfEval[item.id]) ?? 0))+' 分</b>':'<span style="color:var(--danger)">未评</span>'}</div>
+          <div class="self-score-group" style="display:flex;flex-wrap:wrap;gap:6px">
+            ${Array.from({length:item.examScore+1},(_,s)=>{
+              const cur=selfEvalScore(item, exam.selfEval[item.id]);
+              return `<button type="button" class="btn btn-sm ${cur===s?'btn-primary':'btn-outline'}" data-eval="${item.id}" data-v="${s}" style="min-width:36px">${s}</button>`;
+            }).join('')}
+          </div>
+        </div>
+      </div>`:''}`;
+  }
+  return `<div class="exam-q" data-eq="${i}"><div class="eq-num">第 ${i+1} 题 <span style="float:right;color:var(--primary);font-weight:700">${item.examScore} 分</span></div><div class="eq-stem">${mhtml(item.stem)}</div>${body}</div>`;
+}
+function bindExamEvents(){
+  $$('.q-option').forEach(o=>o.addEventListener('click',()=>{
+    if(exam.submitted)return;
+    exam.answers[o.dataset.q]=o.dataset.key;
+    markExamQuestion(o); scheduleDraftSave(); // 选择题作答实时保存（防抖）
+    $$('.q-option[data-q="'+o.dataset.q+'"]').forEach(x=>x.classList.remove('selected'));
+    o.classList.add('selected');
+  }));
+  $$('[data-fill]').forEach(inp=>{
+    inp.addEventListener('input',e=>{ exam.answers[inp.dataset.fill]=e.target.value; markExamQuestion(inp); scheduleDraftSave(); });
+    if(window.MathInput) window.MathInput.attach(inp); // 组卷填空题公式工具栏
+  });
+  $$('[data-essay]').forEach(inp=>inp.addEventListener('input',e=>{ exam.answers[inp.dataset.essay]=e.target.value; markExamQuestion(inp); scheduleDraftSave(); }));
+  $$('[data-reveal]').forEach(b=>b.addEventListener('click',()=>{
+    exam.revealed[b.dataset.reveal]=!exam.revealed[b.dataset.reveal]; markExamQuestion(b); scheduleDraftSave(); renderExam();
+  }));
+  $$('[data-eval]').forEach(b=>b.addEventListener('click',()=>{
+    exam.selfEval[b.dataset.eval]=+b.dataset.v; markExamQuestion(b); scheduleDraftSave(); renderExam();
+  }));
+  // 导出空白试卷（PDF 打印 / Word）
+  if($('#eExportPdf')) $('#eExportPdf').addEventListener('click',()=>{ if(window.ExamExport) window.ExamExport.exportPDF(exam); });
+  if($('#eExportWord')) $('#eExportWord').addEventListener('click',()=>{ if(window.ExamExport) window.ExamExport.exportWord(exam); });
+  $('#eSubmit').addEventListener('click',()=>{
+    const objUn=exam.questions.filter(x=>x.autoJudge&&(exam.answers[x.id]===undefined||exam.answers[x.id]===''));
+    const subUn=exam.questions.filter(x=>!x.autoJudge&&exam.selfEval[x.id]===undefined);
+    let msg='';
+    if(objUn.length) msg+=`还有 ${objUn.length} 道客观题未作答`;
+    if(subUn.length) msg+=(msg?'，':'')+`${subUn.length} 道主观题未自评（按0分计）`;
+    if(msg&&!confirm(msg+'，确定交卷吗？')) return;
+    submitExam();
+  });
+}
+function submitExam(){
+  exam.submitted=true;
+  // 交卷：停止草稿计时器；待正式 Attempt 记录写入成功后再清理进行中草稿（避免提交记录丢失）
+  if(draftTimer){ clearTimeout(draftTimer); draftTimer=null; }
+  const clearExamDraft=()=>{
+    if(!window.ExamDraft) return;
+    if(exam._draftKey) window.ExamDraft.remove(exam._draftKey);
+    if(exam.paperId) window.ExamDraft.remove(exam.paperId);
+  };
+  let score=0, right=0;
+  const secStat={};
+  const rows=exam.questions.map((q,i)=>{
+    const ans=exam.answers[q.id];
+    const ok=judgeExamQuestion(q, ans, exam.selfEval[q.id]);
+    // 客观题答对得满分；主观题按自评选择的分数计分（旧布尔自评返回满分或0分）
+    const earned=q.autoJudge ? (ok?q.examScore:0) : (selfEvalScore(q, exam.selfEval[q.id]) ?? 0);
+    score+=earned; if(ok)right++;
+    if(!secStat[q.examSection]) secStat[q.examSection]={earned:0,full:0,right:0,count:0};
+    secStat[q.examSection].earned+=earned; secStat[q.examSection].full+=q.examScore;
+    secStat[q.examSection].count++; if(ok) secStat[q.examSection].right++;
+    recordAnswer(q,ok,'exam');
+    return {q,i,ans,ok,earned};
+  });
+  const total=exam.questions.length, full=exam.full;
+  const pct=full?Math.round(score/full*100):0;
+  STORE.data.examHistory.unshift({score,full,right,total,ts:now()});
+  if(STORE.data.examHistory.length>20) STORE.data.examHistory.pop();
+  STORE.save();
+  // 保存本次作答记录（复用上面的 rows 判分结果，不覆盖同一试卷的历史作答）
+  if(window.HistoryModule){
+    Promise.resolve(exam.paperSavePromise).then(()=>{
+      if(exam.paperId) return window.HistoryModule.saveAttempt(exam, score, right, rows);
+    }).then(()=>{
+      clearExamDraft(); // 正式记录已落库，清理草稿，避免再次提示恢复
+    }).catch(()=>toast('作答记录保存失败','error'));
+  } else {
+    clearExamDraft();
+  }
+  $('#viewWrap').innerHTML = `<div class="page-head"><h2>成绩报告</h2><p>${exam.mode==='real'?'浙江专升本高数标准卷 · ':''}客观题自动判分，计算/综合题按自评计分</p></div>
+  <div class="card result-card" style="margin-bottom:20px">
+    <div class="result-score">${score}<small>/ ${full} 分</small></div>
+    <div class="result-msg">${pct>=90?'优秀！':pct>=75?'良好！':pct>=60?'及格，继续加油':'还需努力，多刷错题'}</div>
+    <div class="result-detail"><div>答对 <b style="color:var(--success)">${right}</b></div><div>答错 <b style="color:var(--danger)">${total-right}</b></div><div>共 <b>${total}</b> 题</div></div>
+  </div>
+  <div class="card" style="margin-bottom:20px"><h3 class="section-title"><span class="bar"></span>各题型得分</h3>
+    <div class="score-grid">${['单选题','填空题','计算题','综合题'].filter(k=>secStat[k]).map(k=>{
+      const s=secStat[k], p=s.full?Math.round(s.earned/s.full*100):0;
+      return `<div class="score-card"><div class="sc-name">${k}</div><div class="sc-score">${s.earned}<span>/${s.full}</span></div>
+        <div class="sc-right">答对 ${s.right}/${s.count}</div>
+        <div class="progress-bar"><div class="progress-fill" style="width:${p}%;background:${p>=70?'var(--success)':p>=40?'var(--accent)':'var(--danger)'}"></div></div></div>`;
+    }).join('')}</div>
+  </div>
+  <div class="card"><h3 class="section-title"><span class="bar"></span>逐题解析</h3>
+    ${rows.map(r=>`<div style="padding:14px 0;border-bottom:1px solid var(--border)">
+      <div style="display:flex;justify-content:space-between;margin-bottom:6px"><b>第 ${r.i+1} 题（${r.q.examSection}·${r.q.examScore}分）<span style="color:${r.ok?'var(--success)':'var(--danger)'}">${r.q.autoJudge ? (r.ok?'✓ 正确':'✕ 错误') : `自评 ${r.earned}/${r.q.examScore} 分`}</span></b><span style="font-size:12px;color:var(--muted)">${esc(kpName(r.q.kp))} · 得 ${r.earned} 分</span></div>
+      <div style="font-size:14px;margin-bottom:6px">${mhtml(r.q.stem)}</div>
+      <div style="font-size:13px">你的答案：<b style="color:${r.ok?'var(--success)':'var(--danger)'}">${esc(r.ans||(r.q.autoJudge?'未作答':'见自评'))}</b>　正确答案：<b style="color:var(--success)">${mhtml(r.q.answer)}</b></div>
+      <div style="font-size:13px;color:var(--muted);margin-top:6px">解析：${mhtml(r.q.analysis)}</div>
+    </div>`).join('')}
+    <div class="btn-row" style="margin-top:20px"><button class="btn btn-primary" id="eAgain">再组一卷</button><button class="btn btn-outline" id="eExportPdf2">⬇ 导出 PDF</button><button class="btn btn-outline" id="eExportWord2">⬇ 导出 Word</button><button class="btn btn-outline" id="eHome">返回总览</button></div>
+  </div>`;
+  $('#eAgain').addEventListener('click',renderExamSetup);
+  if($('#eExportPdf2')) $('#eExportPdf2').addEventListener('click',()=>{ if(window.ExamExport) window.ExamExport.exportPDF(exam); });
+  if($('#eExportWord2')) $('#eExportWord2').addEventListener('click',()=>{ if(window.ExamExport) window.ExamExport.exportWord(exam); });
+  $('#eHome').addEventListener('click',()=>navigate('dashboard'));
+}
+
+/* ============================================================
+ * 视图 9：题库管理
+ * ============================================================ */
+let bankFilter={ch:'all',type:'all',kw:''};
+function renderBank(){
+  const d=STORE.data;
+  $('#viewWrap').innerHTML = `<div class="page-head"><h2>题库管理</h2><p>共 ${d.questions.length} 道题，支持增删改查、导入导出</p></div>
+  <div class="filter-bar">
+    <select id="bCh"><option value="all">全部章节</option>${CHAPTERS.map(c=>`<option value="${c.id}" ${bankFilter.ch==c.id?'selected':''}>第${c.id}章</option>`).join('')}</select>
+    <select id="bType"><option value="all">全部题型</option><option value="choice" ${bankFilter.type==='choice'?'selected':''}>选择题</option><option value="fill" ${bankFilter.type==='fill'?'selected':''}>填空题</option><option value="solve" ${bankFilter.type==='solve'?'selected':''}>解答题</option></select>
+    <input type="text" id="bKw" placeholder="搜索题干关键词" value="${esc(bankFilter.kw)}" style="min-width:200px">
+    <div class="spacer"></div>
+    <button class="btn btn-primary btn-sm" id="bAdd">+ 新增题目</button>
+    <button class="btn btn-outline btn-sm" id="bImport">导入</button>
+    <button class="btn btn-outline btn-sm" id="bExport">导出</button>
+    <button class="btn btn-danger btn-sm" id="bReset">重置题库</button>
+  </div>
+  <div class="table-wrap"><table><thead><tr><th>章</th><th>题型</th><th>题干</th><th>答案</th><th>知识点</th><th>难度</th><th>操作</th></tr></thead><tbody id="bBody"></tbody></table></div>`;
+  const draw=()=>{
+    let list=d.questions.filter(q=>(bankFilter.ch==='all'||q.chapter==bankFilter.ch)&&(bankFilter.type==='all'||q.type===bankFilter.type)&&(!bankFilter.kw||q.stem.includes(bankFilter.kw)));
+    $('#bBody').innerHTML=list.length?list.map(q=>`<tr>
+      <td>${q.chapter}</td><td>${q.type==='choice'?'选择':q.type==='solve'?'解答':'填空'}</td>
+      <td><div class="cell-stem" title="${esc(q.stem)}">${mhtml(q.stem)}</div></td>
+      <td><b style="color:var(--primary)">${mhtml(q.answer)}</b></td>
+      <td>${esc(kpName(q.kp))}</td><td><span class="tag diff-${q.difficulty}">${diffText[q.difficulty]}</span></td>
+      <td><button class="btn btn-outline btn-sm" data-edit="${q.id}">编辑</button> <button class="btn btn-danger btn-sm" data-delete="${q.id}">删</button></td>
+    </tr>`).join(''):'<tr><td colspan="7" style="text-align:center;padding:30px;color:var(--muted)">没有符合条件的题目</td></tr>';
+    $$('[data-edit]').forEach(b=>b.addEventListener('click',()=>openQuestionForm(b.dataset.edit)));
+    $$('[data-delete]').forEach(b=>b.addEventListener('click',()=>{
+      if(!confirm('确定删除这道题吗？'))return;
+      d.questions=d.questions.filter(q=>q.id!==b.dataset.delete);
+      STORE.save(); updateBadges(); draw(); toast('已删除','success');
+    }));
+  };
+  draw();
+  $('#bCh').addEventListener('change',e=>{bankFilter.ch=e.target.value;draw();});
+  $('#bType').addEventListener('change',e=>{bankFilter.type=e.target.value;draw();});
+  $('#bKw').addEventListener('input',e=>{bankFilter.kw=e.target.value;draw();});
+  $('#bAdd').addEventListener('click',()=>openQuestionForm(null));
+  $('#bExport').addEventListener('click',exportBank);
+  $('#bImport').addEventListener('click',importBank);
+  $('#bReset').addEventListener('click',()=>{
+    modal('重置题库',`<p>将题库恢复为初始 ${QUESTION_BANK.length} 道真题，你的做题记录和错题会保留；自行新增、导入或 AI 保存的题目将被清除。确定吗？</p>`,'<button class="btn btn-outline" data-close>取消</button><button class="btn btn-danger" id="confirmReset">确认重置</button>');
+    $('#confirmReset').addEventListener('click',()=>{
+      const d=STORE.data; d.questions=QUESTION_BANK.map(q=>({...q})); STORE.save(); closeModal(); renderBank(); updateBadges(); toast('题库已重置','success');
+    });
+  });
+}
+function openQuestionForm(qid){
+  const q=qid?getQuestion(qid):null;
+  const isEdit=!!q;
+  const bodyHtml=`<div class="form-grid">
+    <div class="field"><label>章节 <span class="req">*</span></label><select id="fCh">${CHAPTERS.map(c=>`<option value="${c.id}" ${q&&q.chapter==c.id?'selected':''}>第${c.id}章 ${c.name}</option>`).join('')}</select></div>
+    <div class="field"><label>题型</label><select id="fType"><option value="choice" ${q&&q.type==='choice'?'selected':''}>选择题</option><option value="fill" ${q&&q.type==='fill'?'selected':''}>填空题</option><option value="solve" ${q&&q.type==='solve'?'selected':''}>解答题</option></select></div>
+    <div class="field"><label>知识点</label><select id="fKp">${KNOWLEDGE_POINTS.map(k=>`<option value="${k.id}" ${q&&q.kp===k.id?'selected':''}>${esc(k.name)}</option>`).join('')}</select></div>
+    <div class="field"><label>难度</label><select id="fDiff"><option value="1" ${q&&q.difficulty==1?'selected':''}>基础</option><option value="2" ${!q||q.difficulty==2?'selected':''}>中等</option><option value="3" ${q&&q.difficulty==3?'selected':''}>较难</option></select></div>
+  </div>
+  <div class="field"><label>题干 <span class="req">*</span></label><textarea id="fStem" placeholder="输入题目内容">${q?esc(q.stem):''}</textarea></div>
+  <div class="field" id="optField"><label>选项（每行一个，如 A. xxx）</label><textarea id="fOpts" placeholder="A. 选项一&#10;B. 选项二&#10;C. 选项三&#10;D. 选项四">${q&&q.options?q.options.map((o,i)=>'ABCD'[i]+'. '+o).join('\n'):''}</textarea></div>
+  <div class="field"><label>正确答案 <span class="req">*</span></label><input type="text" id="fAns" placeholder="选择题填 A/B/C/D，填空题填答案文本" value="${q?esc(q.answer):''}"></div>
+  <div class="field"><label>解析</label><textarea id="fAnalysis" placeholder="题目解析">${q?esc(q.analysis):''}</textarea></div>`;
+  modal(isEdit?'编辑题目':'新增题目',bodyHtml,`<button class="btn btn-outline" data-close>取消</button><button class="btn btn-primary" id="fSave">保存</button>`,true);
+  const toggleOpts=()=>{ $('#optField').style.display=$('#fType').value==='choice'?'':'none'; };
+  $('#fType').addEventListener('change',toggleOpts); toggleOpts();
+  $('#fSave').addEventListener('click',()=>{
+    const stem=$('#fStem').value.trim(), ans=$('#fAns').value.trim();
+    if(!stem||!ans){toast('题干和答案为必填项','error');return;}
+    const type=$('#fType').value;
+    let options=null;
+    if(type==='choice'){
+      options=$('#fOpts').value.split('\n').map(s=>s.replace(/^[A-Da-d][.．、]\s*/,'').trim()).filter(Boolean);
+      if(options.length<2){toast('选择题至少需要 2 个选项','error');return;}
+    }
+    const obj={chapter:+$('#fCh').value,type,kp:$('#fKp').value,difficulty:+$('#fDiff').value,stem,answer:ans,analysis:$('#fAnalysis').value.trim()||'暂无解析'};
+    if(options)obj.options=options;
+    const d=STORE.data;
+    if(isEdit){ const idx=d.questions.findIndex(x=>x.id===qid); d.questions[idx]={...q,...obj}; }
+    else { obj.id='u'+now(); d.questions.push(obj); }
+    STORE.save(); closeModal(); renderBank(); updateBadges(); toast(isEdit?'已保存':'已添加','success');
+  });
+}
+function exportBank(){
+  const blob=new Blob([JSON.stringify(STORE.data.questions,null,2)],{type:'application/json'});
+  const a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download='高数题库_'+new Date().toISOString().slice(0,10)+'.json'; a.click();
+  toast('题库已导出','success');
+}
+function importBank(){
+  modal('导入题目','<p style="margin-bottom:10px;color:var(--muted)">粘贴 JSON 格式的题目数组（与导出格式相同）</p><textarea id="impText" style="min-height:180px" placeholder=\'[{"chapter":1,"type":"choice","stem":"...","options":["...","..."],"answer":"A","kp":"k1","difficulty":2}]\'></textarea>',
+    '<button class="btn btn-outline" data-close>取消</button><button class="btn btn-primary" id="impGo">导入</button>');
+  $('#impGo').addEventListener('click',()=>{
+    try{
+      const arr=JSON.parse($('#impText').value);
+      if(!Array.isArray(arr))throw new Error('不是数组');
+      const norm = s => String(s || '').replace(/\s+/g, '').trim();
+      const keyOf = q => JSON.stringify([norm(q.stem), (Array.isArray(q.options) ? q.options : []).map(norm), norm(q.answer)]);
+      const seen = new Set(STORE.data.questions.map(keyOf));
+      let added=0, skipped=0;
+      arr.forEach(q=>{
+        if(!q.stem||!q.answer)return;
+        const key = keyOf(q);
+        if (seen.has(key)) { skipped++; return; }
+        seen.add(key);
+        STORE.data.questions.push({id:'i'+now()+Math.random().toString(36).slice(2,6),chapter:q.chapter||1,type:q.type||'choice',kp:q.kp||'k1',difficulty:q.difficulty||2,stem:q.stem,options:Array.isArray(q.options)?q.options:null,answer:String(q.answer),analysis:q.analysis||'暂无解析'});
+        added++;
+      });
+      STORE.save(); closeModal(); renderBank(); updateBadges();
+      toast('成功导入 '+added+' 道题'+(skipped?'，跳过 '+skipped+' 道重复题':''),'success');
+    }catch(e){ toast('导入失败：格式错误','error'); }
+  });
+}
+
+/* ============================================================
+ * 视图 10：AI 智能出题（基于题型的确定性生成器，前端可运行）
+ * ============================================================ */
+const AI_TEMPLATES = [
+  { name:'导数定义极限', chapter:2, kp:'k7', make(){
+      const a=[1,2,3,4][Math.floor(Math.random()*4)], b=[1,2,3][Math.floor(Math.random()*3)];
+      const coeff=a+b;
+      const opts=[coeff-1,coeff,coeff+1,coeff*2].map(String);
+      const ansIdx=1;
+      return {type:'choice',stem:`设 f(x) 在 x₀ 处可导，则极限 lim(h→0) [f(x₀+${a}h)−f(x₀−${b}h)]/h = （  ）`,options:opts,answer:'ABCD'[ansIdx],analysis:`原式=${a}f'(x₀)+${b}f'(x₀)=${coeff}f'(x₀)，若以 f'(x₀) 为单位则系数为 ${coeff}。`,chapter:2,kp:'k7',difficulty:2};
+    }},
+  { name:'第一重要极限', chapter:1, kp:'k4', make(){
+      const k=[2,3,4,5][Math.floor(Math.random()*4)];
+      return {type:'fill',stem:`求极限 lim(x→0) sin(${k}x)/x = ______`,answer:String(k),analysis:`sin(${k}x)/x = ${k}·sin(${k}x)/(${k}x) → ${k}。` ,chapter:1,kp:'k4',difficulty:1};
+    }},
+  { name:'第二重要极限', chapter:1, kp:'k4', make(){
+      const k=[2,3,1/2][Math.floor(Math.random()*3)];
+      const ans=k===2?'e²':k===3?'e³':'√e';
+      return {type:'fill',stem:`求极限 lim(x→∞) (1 + ${k}/x)^x = ______`,answer:ans,analysis:`由第二重要极限，lim(1+${k}/x)^x = e^(${k}) = ${ans}。`,chapter:1,kp:'k4',difficulty:2};
+    }},
+  { name:'多项式求切线斜率', chapter:2, kp:'k8', make(){
+      const a=[1,2,3][Math.floor(Math.random()*3)], b=[1,2,3,4][Math.floor(Math.random()*4)];
+      // f(x)=a/3 x³ + b/2 x², f'(0)=0; 用 f(x)=a/3 x³ + b x, f'(0)=b
+      const slope=b;
+      const opts=[b-1,b,b+1,2*b].map(String);
+      return {type:'choice',stem:`函数 f(x)=(${a}/3)x³ + ${b}x 在 x=0 处的切线斜率为（  ）`,options:opts,answer:'B',analysis:`f'(x)=${a}x² + ${b}，f'(0)=${b}。`,chapter:2,kp:'k8',difficulty:1};
+    }},
+  { name:'原函数与积分', chapter:3, kp:'k11', make(){
+      const c=[2,3,4][Math.floor(Math.random()*3)];
+      // ∫f(cx)dx = F(cx)/c
+      const opts=[`${c}F(${c}x)+C`,`F(${c}x)+C`,`(1/${c})F(${c}x)+C`,`F(x)+C`];
+      return {type:'choice',stem:`若 ∫f(x)dx = F(x)+C，则 ∫f(${c}x)dx = （  ）`,options:opts,answer:'C',analysis:`凑微分：∫f(${c}x)dx = (1/${c})∫f(${c}x)d(${c}x) = (1/${c})F(${c}x)+C。`,chapter:3,kp:'k11',difficulty:2};
+    }},
+  { name:'幂函数积分', chapter:3, kp:'k11', make(){
+      const n=[2,3,4,5][Math.floor(Math.random()*4)];
+      return {type:'fill',stem:`∫ x^${n} dx = ______`,answer:`x^${n+1}/${n+1} + C`,analysis:`幂函数积分公式：∫x^n dx = x^(n+1)/(n+1)+C，故为 x^${n+1}/${n+1}+C。`,chapter:3,kp:'k11',difficulty:1};
+    }},
+  { name:'可分离变量微分方程', chapter:4, kp:'k17', make(){
+      const k=[1,2,3][Math.floor(Math.random()*3)];
+      return {type:'fill',stem:`微分方程 y' = ${k}y 的通解是 ______`,answer:`y = Ce^(${k}x)`,analysis:`分离变量 dy/y=${k}dx，ln|y|=${k}x+C，得 y=Ce^(${k}x)。`,chapter:4,kp:'k17',difficulty:1};
+    }},
+  { name:'微分方程阶数', chapter:4, kp:'k16', make(){
+      const n=[3,4,5][Math.floor(Math.random()*3)];
+      const pow=[2,3][Math.floor(Math.random()*2)];
+      const opts=[n,n*pow,n+1,pow].map(String);
+      return {type:'choice',stem:`微分方程 [y⁽${n}⁾]${pow===2?'²':'³'} + y' = 0 的阶数是（  ）`,options:opts,answer:'A',analysis:`阶数是最高阶导数的阶数 ${n}，与幂次 ${pow} 无关。`,chapter:4,kp:'k16',difficulty:1};
+    }},
+  { name:'p级数敛散性', chapter:5, kp:'k20', make(){
+      const p=[2,3,1/2,1][Math.floor(Math.random()*4)];
+      const ps=p===0.5?'1/2':String(p);
+      const conv=p>1;
+      const opts=['发散','收敛','条件收敛','无法判断'];
+      return {type:'choice',stem:`级数 Σ 1/n^(${ps}) 的敛散性为（  ）`,options:opts,answer:conv?'B':'A',analysis:`p 级数 Σ1/n^p 当 p>1 收敛，p≤1 发散。此处 p=${ps}${conv?'>1，收敛':'≤1，发散'}。`,chapter:5,kp:'k20',difficulty:1};
+    }},
+  { name:'向量数量积', chapter:6, kp:'k23', make(){
+      const a=[Math.floor(Math.random()*5)-2,Math.floor(Math.random()*5)-2,Math.floor(Math.random()*5)-2];
+      const b=[Math.floor(Math.random()*5)-2,Math.floor(Math.random()*5)-2,Math.floor(Math.random()*5)-2];
+      const dot=a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+      const opts=[dot-1,dot,dot+1,dot+2].map(String);
+      return {type:'choice',stem:`设 a=(${a.join(',')}), b=(${b.join(',')})，则 a·b = （  ）`,options:opts,answer:'B',analysis:`a·b = ${a[0]}×${b[0]}+${a[1]}×${b[1]}+${a[2]}×${b[2]} = ${dot}。`,chapter:6,kp:'k23',difficulty:1};
+    }},
+  { name:'平面垂直求参数', chapter:6, kp:'k24', make(){
+      // n1=(1,k,-2), n2=(2,b,3): 垂直 ⟹ 2+bk-6=0 ⟹ k=4/b
+      const bb=[1,2,4][Math.floor(Math.random()*3)];
+      const kk=4/bb;
+      return {type:'fill',stem:`若平面 x+ky−2z=9 与平面 2x+${bb}y+3z=3 垂直，则 k = ______`,answer:String(kk),analysis:`法向量 n₁=(1,k,−2), n₂=(2,${bb},3)，垂直则 n₁·n₂=2+${bb}k−6=0，解得 k=4/${bb}=${kk}。`,chapter:6,kp:'k24',difficulty:2};
+    }}
+];
+function renderAI(){
+  const st = STORE.data.settings;
+  const useApi = !!(st.apiKey && st.apiBaseUrl);
+  $('#viewWrap').innerHTML = `<div class="ai-banner">
+    <h3>✦ AI 智能出题</h3>
+    <p>基于真题题型模板，智能生成同类型的新题目。参数随机变化，可无限练习，生成的题目可加入题库或直接练习。</p>
+  </div>
+  <div class="card">
+    <p class="set-hint">${useApi ? `当前使用已配置的 AI 接口（${esc(st.apiModel||'')}），可在「设置」中修改或清除。` : '当前未配置 AI 接口，使用内置题型模板出题；可在「设置 → AI 接口配置」中填写 API Key 后调用外部接口。'}</p>
+    <div class="form-grid">
+      <div class="field"><label>题目类型</label><select id="aiTpl"><option value="-1">全部章节 · 综合随机</option>${AI_TEMPLATES.map((t,i)=>`<option value="${i}">${esc(t.name)} · 第${t.chapter}章</option>`).join('')}</select></div>
+      <div class="field"><label>生成数量</label><input type="number" id="aiCount" value="5" min="1" max="20"></div>
+    </div>
+    <button class="btn btn-primary" id="aiGen">✦ 生成题目</button>
+  </div>
+  <div id="aiResult"></div>`;
+  $('#aiGen').addEventListener('click', async ()=>{
+    const idx=+$('#aiTpl').value, cnt=Math.max(1,parseInt($('#aiCount').value)||5);
+    const tpl = idx>=0 ? AI_TEMPLATES[idx] : null; // null 表示「全部章节综合随机」
+    $('#aiResult').innerHTML='<div class="loading"><div class="spinner"></div>AI 正在生成题目…</div>';
+    let gen=null;
+    if(useApi){
+      try{ gen = await generateViaAPI(tpl, cnt); }
+      catch(e){ toast('AI 接口调用失败，已改用内置模板：'+e.message,'error'); }
+    }
+    if(!gen){
+      gen=[];
+      for(let i=0;i<cnt;i++){
+        const t = tpl || AI_TEMPLATES[Math.floor(Math.random()*AI_TEMPLATES.length)];
+        const q=t.make();
+        q.id='ai'+now()+i; q.difficulty=q.difficulty||2;
+        gen.push(q);
+      }
+    }
+    STORE.data.aiGenerated=gen; STORE.save();
+    drawAIResult(gen);
+  });
+}
+/* 调用已配置的 OpenAI 兼容 Chat Completions 接口生成题目 */
+async function generateViaAPI(tpl, cnt){
+  const st = STORE.data.settings;
+  const base = String(st.apiBaseUrl||'').trim().replace(/\/+$/,'');
+  if(!base || !st.apiKey) throw new Error('接口未配置');
+  const model = String(st.apiModel||'').trim() || 'gpt-4o-mini';
+  const sys = '你是浙江专升本高等数学命题老师。只输出 JSON 数组，不要输出解释或 Markdown 代码块。所有数学表达式使用纯文本 Unicode 数学符号，禁止输出任何 LaTeX 命令。';
+  const basePrompt = tpl
+    ? `请仿照题型「${tpl.name}」（第 ${tpl.chapter} 章，知识点：${kpName(tpl.kp)}）生成 ${cnt} 道高等数学题目。`
+    : `请综合浙江专升本高等数学第 1~6 章（函数极限连续、导数与微分、积分学、微分方程、无穷级数、向量与空间解析几何）随机生成 ${cnt} 道题目，尽量覆盖不同章节，题型包含选择、填空、解答。`;
+  const kpRule = tpl ? `kp（知识点 ID，固定为 "${tpl.kp}"）` : 'kp（可留空，系统会自动匹配）';
+  const prompt = `${basePrompt}每题是一个 JSON 对象，字段：type（choice/fill/solve 之一）、stem（题干）、options（选择题为 4 个选项的字符串数组，只写选项内容不要带 A./B./C./D. 前缀；非选择题为 null）、answer（选择题填 A/B/C/D，填空题填最终答案，解答题填答案要点）、analysis（详细解析）、chapter（1~6 章节号整数）、${kpRule}、difficulty（1-3 的整数）。
+排版要求：数学式一律用纯文本 Unicode 书写，不要使用 LaTeX（禁止出现反斜杠命令、$、\\( \\) 等标记）。示例写法：f(x)、x₀、f′(x₀)、lim(h→0)、√(x+1)、x²、∫、π、α、≤、≥、≠、∞、分式写成 a/b 或带括号的 (a)/(b)，下标用 ₀₁₂₃，上标用 ²³。要求中文出题、数学内容正确。只输出 JSON 数组。`;
+  const res = await fetch(base + '/chat/completions', {
+    method:'POST',
+    headers:{'Content-Type':'application/json','Authorization':'Bearer '+st.apiKey},
+    body: JSON.stringify({ model, temperature:0.7, messages:[{role:'system',content:sys},{role:'user',content:prompt}] })
+  });
+  if(!res.ok) throw new Error('HTTP '+res.status);
+  const json = await res.json();
+  const content = json && json.choices && json.choices[0] && json.choices[0].message && json.choices[0].message.content;
+  if(!content) throw new Error('返回内容为空');
+  let text = String(content).trim().replace(/^```(?:json)?\s*/i,'').replace(/```\s*$/,'').trim();
+  const s = text.indexOf('['), e = text.lastIndexOf(']');
+  if(s>=0 && e>s) text = text.slice(s, e+1);
+  const arr = JSON.parse(text);
+  if(!Array.isArray(arr) || !arr.length) throw new Error('解析失败');
+  const fallbackType = tpl ? (tpl.make().type || 'choice') : 'choice';
+  const stripPrefix = s => String(s||'').replace(/^[A-Da-d][.．、:：]\s*/,'').trim();
+  const list = arr.filter(q=>q && q.stem && q.answer).map((q,i)=>{
+    let type = ['choice','fill','solve'].includes(q.type) ? q.type : fallbackType;
+    let options = type==='choice' && Array.isArray(q.options) ? q.options.map(o=>stripPrefix(String(o))).filter(Boolean).slice(0,4) : null;
+    if(type==='choice' && (!options || options.length<2)){ type='fill'; options=null; }
+    const chapter = Math.min(6, Math.max(1, +q.chapter || (tpl ? tpl.chapter : 1)));
+    const kp = q.kp || (tpl ? tpl.kp : ((KNOWLEDGE_POINTS.find(k=>k.chapter===chapter)||KNOWLEDGE_POINTS[0]).id));
+    return {
+      id:'ai'+now()+i,
+      chapter,
+      type,
+      kp,
+      difficulty:+q.difficulty || 2,
+      stem:String(q.stem),
+      options,
+      answer:String(q.answer).trim(),
+      analysis:String(q.analysis||'暂无解析')
+    };
+  });
+  if(!list.length) throw new Error('未生成有效题目');
+  return list;
+}
+function drawAIResult(gen){
+  $('#aiResult').innerHTML = `<div class="card" style="margin-top:20px">
+    <div class="section-title"><span class="bar"></span>生成结果（${gen.length} 题）</div>
+    <div class="btn-row" style="margin-bottom:16px">
+      <button class="btn btn-primary" id="aiPractice">直接练习这些题</button>
+      <button class="btn btn-ghost" id="aiSaveBank">加入题库</button>
+    </div>
+    ${gen.map((q,i)=>`<div style="padding:14px 0;border-bottom:1px solid var(--border)">
+      <div style="font-weight:600;margin-bottom:6px">${i+1}. ${mhtml(q.stem)}</div>
+      ${q.options?`<div style="font-size:13px;color:var(--muted)">${q.options.map((o,j)=>'ABCD'[j]+'. '+mhtml(o)).join('　')}</div>`:''}
+      <div style="font-size:13px;margin-top:6px;color:var(--primary)">答案：${mhtml(q.answer)}　<span style="color:var(--muted)">${mhtml(q.analysis)}</span></div>
+      <span class="tag ch">${esc(chName(q.chapter))}</span><span class="tag kp">${esc(kpName(q.kp))}</span>
+    </div>`).join('')}
+  </div>`;
+  $('#aiPractice').addEventListener('click',()=>startQuiz(gen,'ai','AI 智能出题练习'));
+  $('#aiSaveBank').addEventListener('click',()=>{
+    const d=STORE.data;
+    gen.forEach((g,i)=>d.questions.push({...g,id:'aiq'+now()+i}));
+    STORE.save(); updateBadges(); toast('已加入题库 '+gen.length+' 题','success');
+  });
+}
+
+/* 从试卷历史打开已保存试卷（携带题目快照与上次作答），复用现有答题与判分界面 */
+window.openPaperForAnswer = function(paper, answers, selfEval){
+  const qs=(paper.questions||[]).map(q=>({...q}));
+  exam={
+    questions:qs,
+    answers:Object.assign({},answers||{}),
+    selfEval:Object.assign({},selfEval||{}),
+    revealed:{},
+    mode:paper.mode||'custom',
+    full:paper.full||qs.reduce((s,q)=>s+(q.examScore||0),0),
+    submitted:false,
+    paperId:paper.id,
+    startedAt:now(),
+    currentIndex:0,
+    _draftKey:null,
+    _paperTitle:paper.title||null,
+    paperSavePromise:Promise.resolve()
+  };
+  currentView='exam';
+  $$('.nav-item').forEach(n=>n.classList.toggle('active',n.dataset.view==='exam'));
+  $('#topbarTitle').textContent=VIEW_TITLES.exam;
+  $('#sidebar').classList.remove('open');
+  renderExam();
+  window.scrollTo(0,0);
+  flushDraftSave({silent:true}); // 打开试卷即建立/更新进行中草稿
+};
+
+/* ============================================================
+ * 视图 11：设置
+ * ============================================================ */
+function renderSettings(){
+  const st = STORE.data.settings;
+  const s = calcStats();
+  $('#viewWrap').innerHTML = `<div class="page-head"><h2>设置</h2><p>外观主题、刷题偏好、AI 接口配置与本地学习数据管理</p></div>
+
+  <div class="card" style="max-width:820px">
+    <h3 class="section-title"><span class="bar"></span>外观</h3>
+    <div class="field" style="margin-bottom:0"><label>主题模式</label>
+      <div class="radio-group" id="setTheme">
+        <div class="radio-pill ${st.theme!=='dark'?'checked':''}" data-v="light">浅色模式</div>
+        <div class="radio-pill ${st.theme==='dark'?'checked':''}" data-v="dark">深色模式</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card" style="max-width:820px">
+    <h3 class="section-title"><span class="bar"></span>刷题偏好</h3>
+    <div class="form-grid">
+      <div class="field"><label>刷题模式默认题目数量</label><input type="number" id="setCount" min="1" max="100" value="${st.practiceCount||10}"></div>
+      <div class="field"><label>答对后自动进入下一题（约 1.2 秒后）</label>
+        <div class="radio-group" id="setAutoNext">
+          <div class="radio-pill ${st.autoNext?'':'checked'}" data-v="0">关闭</div>
+          <div class="radio-pill ${st.autoNext?'checked':''}" data-v="1">开启</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card" style="max-width:820px">
+    <h3 class="section-title"><span class="bar"></span>AI 接口配置 <span class="tag ch" style="margin-left:6px">${st.apiKey?'已配置':'未配置'}</span></h3>
+    <p class="set-hint">支持 OpenAI Chat Completions 兼容接口。保存后「AI 智能出题」会优先调用该接口生成题目，未配置或调用失败时自动回退到内置模板。API Key 仅保存在当前浏览器本地（localStorage），不会上传到本网站；请求由浏览器直接发往你填写的接口地址，请确认该接口允许跨域（CORS）访问。</p>
+    <div class="form-grid">
+      <div class="field"><label>接口地址（Base URL）</label><input type="text" id="setApiBase" placeholder="https://api.openai.com/v1" value="${esc(st.apiBaseUrl||'')}"></div>
+      <div class="field"><label>模型名称</label><input type="text" id="setApiModel" placeholder="gpt-4o-mini" value="${esc(st.apiModel||'')}"></div>
+    </div>
+    <div class="field"><label>API Key</label><input type="password" id="setApiKey" placeholder="sk-..." value="${esc(st.apiKey||'')}" autocomplete="off"></div>
+    <div class="btn-row">
+      <button class="btn btn-primary" id="setApiSave">保存接口配置</button>
+      <button class="btn btn-outline" id="setApiTest">测试连接</button>
+      <button class="btn btn-danger" id="setApiClear">清除密钥</button>
+    </div>
+  </div>
+
+  <div class="card" style="max-width:820px">
+    <h3 class="section-title"><span class="bar"></span>公式识别 OCR <span class="tag ch" style="margin-left:6px">${(st.ocr && st.ocr.provider && st.ocr.apiKey)?'已配置':'未配置'}</span></h3>
+    <p class="set-hint">用于草稿纸「∑ 识别公式」：将手写笔迹裁剪为白底黑字图片后调用所选 OCR 接口，识别结果会填入当前填空输入框，可继续编辑后再提交。配置保存在浏览器本地，不会上传到本网站；Key 也可通过环境变量方式注入（window.__OCR_CONFIG__ = { provider, baseUrl, apiKey }）。</p>
+    <div class="form-grid">
+      <div class="field"><label>识别服务商</label><select id="setOcrProvider">
+        <option value="" ${!st.ocr.provider?'selected':''}>未启用</option>
+        <option value="simpletex" ${st.ocr.provider==='simpletex'?'selected':''}>SimpleTex（token 请求头）</option>
+        <option value="mathpix" ${st.ocr.provider==='mathpix'?'selected':''}>Mathpix（Key 填 app_id:app_key）</option>
+        <option value="custom" ${st.ocr.provider==='custom'?'selected':''}>自定义接口（FormData: file）</option>
+      </select></div>
+      <div class="field"><label>API 地址（Base URL）</label><input type="text" id="setOcrBase" placeholder="留空使用默认地址，如 https://server.simpletex.cn" value="${esc((st.ocr && st.ocr.baseUrl)||'')}"></div>
+    </div>
+    <div class="form-grid">
+      <div class="field"><label>API Key</label><input type="password" id="setOcrKey" placeholder="仅保存在本机浏览器" value="${esc((st.ocr && st.ocr.apiKey)||'')}" autocomplete="off"></div>
+      <div class="field"><label>超时时间（毫秒）</label><input type="number" id="setOcrTimeout" min="2000" max="60000" step="1000" value="${(st.ocr && st.ocr.timeoutMs)||15000}"></div>
+    </div>
+    <div class="btn-row">
+      <button class="btn btn-primary" id="setOcrSave">保存 OCR 配置</button>
+      <button class="btn btn-danger" id="setOcrClear">清除 OCR 配置</button>
+    </div>
+  </div>
+
+  <div class="card" style="max-width:820px">
+    <h3 class="section-title"><span class="bar"></span>数据管理</h3>
+    <p class="set-hint">当前本地数据：做题 ${s.attempts} 题次 · 错题 ${s.wrongCount} 道 · 试卷历史 ${(STORE.data.examHistory||[]).length} 份 · 题库 ${s.total} 题。导出文件包含学习数据与题库（含自建题目），不包含 API Key。</p>
+    <div class="btn-row">
+      <button class="btn btn-outline" id="setExport">导出学习数据</button>
+      <button class="btn btn-outline" id="setImport">导入学习数据</button>
+      <button class="btn btn-danger" id="setClearRecords">清空做题记录</button>
+      <button class="btn btn-danger" id="setResetAll">恢复全部默认</button>
+    </div>
+  </div>
+
+  <div class="card" style="max-width:820px">
+    <h3 class="section-title"><span class="bar"></span>关于</h3>
+    <p class="set-hint" style="margin-bottom:0">专升本高数刷题宝 · 浙江专升本高等数学刷题工具。所有学习数据均保存在本地浏览器中，无需登录即可离线使用。</p>
+  </div>`;
+
+  // 外观主题
+  bindRadio('setTheme');
+  $$('#setTheme .radio-pill').forEach(p=>p.addEventListener('click',()=>{
+    STORE.data.settings.theme = p.dataset.v==='dark' ? 'dark' : 'light';
+    STORE.save(); applyTheme(); toast('主题已切换','success');
+  }));
+
+  // 刷题偏好
+  $('#setCount').addEventListener('change', e=>{
+    const v = Math.min(100, Math.max(1, parseInt(e.target.value)||10));
+    e.target.value = v;
+    STORE.data.settings.practiceCount = v;
+    STORE.save(); toast('默认题目数量已保存','success');
+  });
+  bindRadio('setAutoNext');
+  $$('#setAutoNext .radio-pill').forEach(p=>p.addEventListener('click',()=>{
+    STORE.data.settings.autoNext = p.dataset.v==='1';
+    STORE.save(); toast('已'+(STORE.data.settings.autoNext?'开启':'关闭')+'自动下一题','success');
+  }));
+
+  // AI 接口配置
+  $('#setApiSave').addEventListener('click',()=>{
+    const st2 = STORE.data.settings;
+    st2.apiBaseUrl = $('#setApiBase').value.trim() || 'https://api.openai.com/v1';
+    st2.apiModel = $('#setApiModel').value.trim() || 'gpt-4o-mini';
+    st2.apiKey = $('#setApiKey').value.trim();
+    STORE.save(); renderSettings();
+    toast(st2.apiKey?'接口配置已保存':'配置已保存（API Key 为空，仍使用内置模板）','success');
+  });
+  $('#setApiTest').addEventListener('click', async ()=>{
+    const base = ($('#setApiBase').value.trim() || 'https://api.openai.com/v1').replace(/\/+$/,'');
+    const key = $('#setApiKey').value.trim();
+    const model = $('#setApiModel').value.trim() || 'gpt-4o-mini';
+    if(!key){ toast('请先填写 API Key','error'); return; }
+    const btn = $('#setApiTest'); btn.disabled = true; const old = btn.textContent; btn.textContent = '测试中…';
+    try{
+      const res = await fetch(base + '/chat/completions', {
+        method:'POST',
+        headers:{'Content-Type':'application/json','Authorization':'Bearer '+key},
+        body: JSON.stringify({ model, messages:[{role:'user',content:'回复 OK'}], max_tokens:5 })
+      });
+      if(!res.ok) throw new Error('HTTP '+res.status);
+      toast('连接成功，接口可用','success');
+    }catch(err){
+      toast('连接失败：'+err.message,'error');
+    }finally{ btn.disabled = false; btn.textContent = old; }
+  });
+  $('#setApiClear').addEventListener('click',()=>{
+    if(!STORE.data.settings.apiKey){ toast('当前未配置密钥'); return; }
+    modal('清除密钥','<p>确定清除已保存的 API Key 吗？清除后「AI 智能出题」将使用内置题型模板。</p>',
+      '<button class="btn btn-outline" data-close>取消</button><button class="btn btn-danger" id="confirmApiClear">确认清除</button>');
+    $('#confirmApiClear').addEventListener('click',()=>{
+      STORE.data.settings.apiKey = '';
+      STORE.save(); closeModal(); renderSettings(); toast('API Key 已清除','success');
+    });
+  });
+
+  // 公式识别 OCR 配置
+  const ocrDefaults = (window.FormulaOCR && window.FormulaOCR.PROVIDERS) || {
+    simpletex: { defaultBase: 'https://server.simpletex.cn' },
+    mathpix: { defaultBase: 'https://api.mathpix.com' },
+    custom: { defaultBase: '' }
+  };
+  const syncOcrPlaceholder = () => {
+    const p = $('#setOcrProvider').value;
+    const baseInput = $('#setOcrBase');
+    const dft = (ocrDefaults[p] && ocrDefaults[p].defaultBase) || '';
+    baseInput.placeholder = p === 'custom' ? 'https://your-ocr-api.example.com/recognize' : (dft ? '留空使用默认地址：' + dft : '请填写接口地址');
+  };
+  $('#setOcrProvider').addEventListener('change', syncOcrPlaceholder);
+  syncOcrPlaceholder();
+  $('#setOcrSave').addEventListener('click',()=>{
+    const o = STORE.data.settings.ocr;
+    o.provider = $('#setOcrProvider').value;
+    o.baseUrl = $('#setOcrBase').value.trim();
+    o.apiKey = $('#setOcrKey').value.trim();
+    o.timeoutMs = Math.min(60000, Math.max(2000, parseInt($('#setOcrTimeout').value)||15000));
+    STORE.save(); renderSettings();
+    toast(o.provider && o.apiKey ? 'OCR 配置已保存，可在草稿纸点击「∑ 识别公式」' : '已保存（服务商或 Key 为空，识别功能暂不可用）','success');
+  });
+  $('#setOcrClear').addEventListener('click',()=>{
+    STORE.data.settings.ocr = Object.assign({}, SETTINGS_DEFAULTS.ocr);
+    STORE.save(); renderSettings(); toast('OCR 配置已清除','success');
+  });
+
+  // 数据管理
+  $('#setExport').addEventListener('click',()=>{
+    const { apiKey, ocr, ...safeSettings } = STORE.data.settings;
+    safeSettings.ocr = Object.assign({}, ocr, { apiKey: '' });
+    const payload = {
+      app: 'zsbk-math-quiz',
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      data: { ...STORE.data, settings: safeSettings }
+    };
+    const blob = new Blob([JSON.stringify(payload,null,2)],{type:'application/json'});
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = '高数学习数据_'+new Date().toISOString().slice(0,10)+'.json';
+    a.click();
+    toast('学习数据已导出','success');
+  });
+  $('#setImport').addEventListener('click',()=>{
+    modal('导入学习数据',
+      '<p class="set-hint">粘贴此前导出的学习数据 JSON 内容。导入会覆盖当前做题记录、错题本、知识点掌握度、背诵标记、试卷历史与题库（含自建题目）；已保存的 API Key 不受影响。</p><textarea id="impDataText" style="min-height:180px" placeholder="粘贴导出的 JSON..."></textarea>',
+      '<button class="btn btn-outline" data-close>取消</button><button class="btn btn-primary" id="impDataGo">导入</button>', true);
+    $('#impDataGo').addEventListener('click',()=>{
+      try{
+        const obj = JSON.parse($('#impDataText').value);
+        const data = obj && obj.data && typeof obj.data==='object' ? obj.data : obj;
+        if(!data || typeof data!=='object' || Array.isArray(data)) throw new Error('格式不正确');
+        if(!Array.isArray(data.questions) || !data.questions.length) throw new Error('缺少题库数据');
+        const d = STORE.defaults();
+        ['records','wrong','mastery','recite','examHistory','aiGenerated'].forEach(k=>{ if(data[k]!==undefined) d[k] = data[k]; });
+        d.questions = data.questions;
+        if(data.settings && typeof data.settings==='object'){
+          const keepOcrKey = (STORE.data.settings.ocr && STORE.data.settings.ocr.apiKey) || '';
+          d.settings = Object.assign({}, d.settings, data.settings, { apiKey: STORE.data.settings.apiKey });
+          if(data.settings.ocr) d.settings.ocr = Object.assign({}, d.settings.ocr || {}, { apiKey: keepOcrKey });
+          else d.settings.ocr = Object.assign({}, STORE.data.settings.ocr || SETTINGS_DEFAULTS.ocr);
+        }
+        STORE.data = d; STORE.save();
+        closeModal(); applyTheme(); updateBadges(); renderSettings();
+        toast('学习数据已导入','success');
+      }catch(err){ toast('导入失败：'+err.message,'error'); }
+    });
+  });
+  $('#setClearRecords').addEventListener('click',()=>{
+    modal('清空做题记录','<p>将清空做题记录、错题本、知识点掌握度、背诵标记、试卷历史与 AI 出题缓存；题库与设置保持不变。此操作不可撤销。</p>',
+      '<button class="btn btn-outline" data-close>取消</button><button class="btn btn-danger" id="confirmClearRecords">确认清空</button>');
+    $('#confirmClearRecords').addEventListener('click',()=>{
+      const d = STORE.data;
+      d.records = []; d.wrong = {}; d.mastery = {}; d.recite = {}; d.examHistory = []; d.aiGenerated = [];
+      STORE.save(); closeModal(); updateBadges(); renderSettings(); toast('做题记录已清空','success');
+    });
+  });
+  $('#setResetAll').addEventListener('click',()=>{
+    modal('恢复全部默认','<p>将清空所有本地学习数据并把题库恢复为初始题库，外观、刷题偏好与 AI 接口配置（含 API Key）也会重置为默认值。此操作不可撤销。</p>',
+      '<button class="btn btn-outline" data-close>取消</button><button class="btn btn-danger" id="confirmResetAll">确认恢复</button>');
+    $('#confirmResetAll').addEventListener('click',()=>{
+      STORE.data = STORE.defaults(); STORE.save();
+      applyTheme(); closeModal(); updateBadges(); renderSettings(); toast('已恢复全部默认','success');
+    });
+  });
+}
+
+/* ============================================================
+ * 初始化
+ * ============================================================ */
+function init(){
+  $$('.nav-item').forEach(n=>n.addEventListener('click',()=>navigate(n.dataset.view)));
+  $('#menuToggle').addEventListener('click',()=>$('#sidebar').classList.toggle('open'));
+  // 键盘快捷键：答题时 A/B/C/D
+  document.addEventListener('keydown',e=>{
+    if(currentView!=='quiz'||!quiz||quiz.finished)return;
+    const q=quiz.queue[quiz.idx];
+    if(q.type==='choice' && !quiz.submitted[q.id] && 'ABCD'.includes(e.key.toUpperCase())){
+      const k=e.key.toUpperCase();
+      if(k.charCodeAt(0)-65 < q.options.length){ quiz.answers[q.id]=k; renderQuiz(); }
+    }
+    if(e.key==='Enter'){
+      if($('#submitAns')) $('#submitAns').click();
+      else if($('#nextQ')) $('#nextQ').click();
+    }
+  });
+  // 页面切后台 / 锁屏 / 关闭或刷新：同步兜底保存答题草稿（只在答题页且未交卷时）
+  document.addEventListener('visibilitychange',()=>{ if(document.visibilityState==='hidden') flushDraftSave({silent:true}); });
+  window.addEventListener('pagehide',()=>{ flushDraftSave({silent:true}); });
+  window.addEventListener('beforeunload', e=>{
+    if(currentView==='exam' && exam && !exam.submitted && hasExamWork(exam)){
+      flushDraftSave({silent:true});
+      e.preventDefault();
+      e.returnValue='当前作答尚未提交，确定离开吗？';
+      return e.returnValue;
+    }
+  });
+  updateBadges();
+  renderDashboard();
+  // 刷新/重开页面后检测未完成草稿并提示恢复（轻延迟，避免阻塞首屏渲染）
+  setTimeout(()=>{
+    if(currentView!=='dashboard' || $('#modalRoot').innerHTML) return;
+    const drafts = window.ExamDraft ? window.ExamDraft.list() : [];
+    if(drafts.length) showDraftResumeModal(drafts[0]);
+  }, 350);
+  if (STORE._migrated) {
+    setTimeout(()=>toast('题库已更新至最新 '+STORE.data.questions.length+' 题','success'), 400);
+  }
+}
+init();

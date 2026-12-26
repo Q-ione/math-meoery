@@ -1,0 +1,36 @@
+/* ============================================================
+ * 试卷历史 / 错题复习 新增样式（复用主站 CSS 变量，不覆盖现有规则）
+ * ============================================================ */
+.hi-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-bottom:16px}
+.hi-toolbar select,.hi-toolbar input{height:34px;padding:0 10px;border:1px solid var(--border);border-radius:8px;background:var(--card);color:var(--text);font-size:13px;font-family:inherit}
+.hi-toolbar input{min-width:180px;flex:1;max-width:320px}
+.hi-toolbar .spacer{flex:1}
+.hi-tag{display:inline-block;font-size:11px;padding:1px 8px;border-radius:20px;font-weight:600;vertical-align:middle}
+.hi-tag.todo{background:#fffbeb;color:#b45309}
+.hi-tag.done{background:#ecfdf5;color:#047857}
+.hi-tag.kp{background:var(--primary-l);color:var(--primary)}
+.hi-tag.danger{background:#fef2f2;color:var(--danger)}
+.hi-row{display:flex;align-items:flex-start;gap:14px;padding:14px 16px;border-bottom:1px solid var(--border);flex-wrap:wrap}
+.hi-row:last-child{border-bottom:none}
+.hi-row-main{flex:1;min-width:220px}
+.hi-row-title{font-weight:700;font-size:14px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.hi-row-sub{font-size:12px;color:var(--muted);margin-top:4px;display:flex;gap:12px;flex-wrap:wrap}
+.hi-row-actions{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.hi-score{font-size:20px;font-weight:800;color:var(--primary);min-width:72px;text-align:center}
+.hi-score small{font-size:11px;color:var(--muted);font-weight:400;display:block}
+.hi-empty{text-align:center;padding:48px 20px;color:var(--muted)}
+.hi-empty .ico{font-size:36px;opacity:.5;margin-bottom:8px}
+.hi-q{padding:14px 0;border-bottom:1px solid var(--border)}
+.hi-q:last-child{border-bottom:none}
+.hi-q-head{display:flex;justify-content:space-between;gap:10px;align-items:center;margin-bottom:6px;font-size:13px;flex-wrap:wrap}
+.hi-q-stem{font-size:14px;margin-bottom:8px;white-space:pre-wrap}
+.hi-q-ans{font-size:13px;color:var(--muted)}
+.hi-q-ans b.ok{color:var(--success)} .hi-q-ans b.bad{color:var(--danger)}
+.hi-q-analysis{font-size:12px;color:var(--muted);margin-top:6px;background:var(--bg);border-radius:8px;padding:8px 10px}
+.hi-badge-num{display:inline-block;min-width:20px;text-align:center;background:#fef2f2;color:var(--danger);border-radius:20px;font-size:11px;font-weight:700;padding:1px 6px}
+.hi-storage-tip{font-size:12px;color:var(--muted);margin-bottom:12px}
+@media (max-width:768px){
+  .hi-row{padding:12px}
+  .hi-toolbar input{max-width:none;flex-basis:100%}
+  .hi-row-actions{width:100%}
+}
