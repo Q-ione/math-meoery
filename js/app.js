@@ -36,28 +36,37 @@ const STORE = {
   bankVerKey: 'zsbk_math_bank_ver',
   stemPatchKey: 'zsbk_math_stem_ver',
   load(){
-    try {
-      const raw = localStorage.getItem(this.key);
-      this.data = raw ? JSON.parse(raw) : this.defaults();
-    } catch(e){ this.data = this.defaults(); }
+    const curVer = (typeof BANK_VERSION !== 'undefined') ? BANK_VERSION : 1;
+    // 题库版本迁移：保留全部学习数据与自建题，按 id/题号/内容映射旧记录，迁移前自动备份
+    if (typeof window !== 'undefined' && window.BankMigrate && typeof window.BankMigrate.load === 'function') {
+      const res = window.BankMigrate.load({
+        storage: localStorage,
+        dataKey: this.key,
+        versionKey: this.bankVerKey,
+        backupKey: window.BankMigrate.BACKUP_KEY,
+        corruptBackupKey: window.BankMigrate.CORRUPT_BACKUP_KEY,
+        defaults: this.defaults(),
+        newQuestions: QUESTION_BANK,
+        curVersion: curVer
+      });
+      this.data = res.data;
+      this._migrated = !!res.migrated;
+      this._migrationFailed = !!res.failed;
+      this._migrationReport = res.report || null;
+    } else {
+      // 兜底：缺少迁移模块时只做安全读取，绝不因版本变化清空学习数据
+      try {
+        const raw = localStorage.getItem(this.key);
+        const parsed = raw ? JSON.parse(raw) : null;
+        this.data = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : this.defaults();
+      } catch(e){ this.data = this.defaults(); }
+    }
     // 兼容性：补齐字段
     const d = this.defaults();
     for (const k in d) if (this.data[k] === undefined) this.data[k] = d[k];
     // 设置字段合并，补齐后续新增的配置项
     this.data.settings = Object.assign({}, SETTINGS_DEFAULTS, this.data.settings || {});
     this.data.settings.ocr = Object.assign({}, SETTINGS_DEFAULTS.ocr, this.data.settings.ocr || {});
-    // 题库版本迁移：题库内容升级后自动刷新本地缓存，保留用户自建题目；
-    // 因题目重新编号，旧做题记录会失效，故一并重置个人数据。
-    const savedVer = parseInt(localStorage.getItem(this.bankVerKey) || '1', 10);
-    const curVer = (typeof BANK_VERSION !== 'undefined') ? BANK_VERSION : 1;
-    if (savedVer < curVer) {
-      const custom = (this.data.questions || []).filter(q => /^[uia]/.test(String(q.id)));
-      this.data = this.defaults();
-      this.data.questions = [...this.data.questions, ...custom];
-      try { localStorage.setItem(this.bankVerKey, String(curVer)); } catch(e){}
-      this.save();
-      this._migrated = true;
-    }
     // 题干措辞补丁：仅同步个别重名题的题干，不动题号与个人做题记录
     const savedStemVer = parseInt(localStorage.getItem(this.stemPatchKey) || '0', 10);
     if (savedStemVer < 1) {
@@ -72,8 +81,8 @@ const STORE = {
     return this.data;
   },
   save(){
-    try { localStorage.setItem(this.key, JSON.stringify(this.data)); }
-    catch(e){ toast('存储空间不足','error'); }
+    try { localStorage.setItem(this.key, JSON.stringify(this.data)); return true; }
+    catch(e){ toast('存储空间不足','error'); return false; }
   },
   reset(){ this.data = this.defaults(); this.save(); }
 };
@@ -121,26 +130,33 @@ const diffText = {1:'基础',2:'中等',3:'较难'};
 
 /* ---------- 统计计算 ---------- */
 function calcStats(){
+  if (window.BankMigrate && typeof window.BankMigrate.computeStats === 'function') {
+    return window.BankMigrate.computeStats(STORE.data);
+  }
   const d = STORE.data;
   const total = d.questions.length;
-  const doneIds = new Set(d.records.map(r=>r.qid));
-  const done = doneIds.size;
-  const right = d.records.filter(r=>r.correct).length;
-  const attempts = d.records.length;
-  const acc = attempts ? Math.round(right/attempts*100) : 0;
-  const wrongCount = Object.keys(d.wrong).length;
-  return {total, done, right, attempts, acc, wrongCount, progress: total?Math.round(done/total*100):0};
+  const ids = new Set(d.questions.map(q=>String(q.id)));
+  const records = (d.records || []).filter(r=>r && r.qid!==undefined && ids.has(String(r.qid)));
+  const doneIds = new Set(records.map(r=>String(r.qid)));
+  const done = Math.min(doneIds.size, total);
+  const right = records.filter(r=>r.correct===true).length;
+  const attempts = records.length;
+  const acc = attempts ? Math.min(100, Math.max(0, Math.round(right/attempts*100))) : 0;
+  const wrongCount = Object.keys(d.wrong || {}).filter(k=>ids.has(String(k)) && d.wrong[k] && typeof d.wrong[k]==='object').length;
+  const progress = total ? Math.min(100, Math.max(0, Math.round(done/total*100))) : 0;
+  return {total, done, right, attempts, acc, wrongCount, progress};
 }
 
 /* 计算知识点薄弱度：错误率越高、答错次数越多越薄弱 */
 function calcWeak(){
   const d = STORE.data;
+  const currentIds = new Set((d.questions || []).filter(q=>q && q.id!==undefined).map(q=>String(q.id)));
   const arr = [];
   KNOWLEDGE_POINTS.forEach(k=>{
     const m = d.mastery[k.id] || {right:0,total:0};
-    const wrongRelated = Object.values(d.wrong).filter(w=>w.kp===k.id).length;
+    const wrongRelated = Object.keys(d.wrong || {}).filter(qid=>currentIds.has(String(qid)) && d.wrong[qid] && d.wrong[qid].kp===k.id).length;
     if(m.total===0 && wrongRelated===0) return;
-    const errRate = m.total ? (m.total-m.right)/m.total : 1;
+    const errRate = m.total ? Math.min(1, Math.max(0, (m.total-m.right)/m.total)) : 1;
     // 薄弱分 = 错误率*70 + 错题堆积*10，封顶100
     const score = Math.min(100, Math.round(errRate*70 + wrongRelated*10));
     arr.push({...k, ...m, wrongRelated, errRate, score});
@@ -204,7 +220,7 @@ function renderView(view){
 }
 
 function updateBadges(){
-  const wc = Object.keys(STORE.data.wrong).length;
+  const wc = calcStats().wrongCount;
   $('#wrongBadge').textContent = wc;
   const weak = calcWeak().filter(w=>w.score>=40).length;
   $('#weakBadge').textContent = weak;
@@ -245,7 +261,7 @@ function renderDashboard(){
           ${CHAPTERS.map(c=>{
             const qs=STORE.data.questions.filter(q=>q.chapter===c.id);
             const dn=qs.filter(q=>s_done(q.id)).length;
-            const pct=qs.length?Math.round(dn/qs.length*100):0;
+            const pct=qs.length?Math.min(100,Math.max(0,Math.round(dn/qs.length*100))):0;
             return `<div style="margin-bottom:10px"><div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:4px"><span>第${c.id}章 ${c.name}</span><span style="color:var(--muted)">${dn}/${qs.length}</span></div><div class="progress-bar"><div class="progress-fill" style="width:${pct}%;background:var(--primary)"></div></div></div>`;
           }).join('')}
         </div>
@@ -261,7 +277,7 @@ function renderDashboard(){
     </div>`;
   $$('[data-go]').forEach(b=>b.addEventListener('click',()=>navigate(b.dataset.go)));
 }
-function s_done(qid){ return STORE.data.records.some(r=>r.qid===qid); }
+function s_done(qid){ return STORE.data.records.some(r=>r && r.qid===qid); }
 
 /* ============================================================
  * 通用答题引擎
@@ -463,7 +479,7 @@ function renderChapter(){
   <div class="chapter-grid">${CHAPTERS.map(c=>{
     const qs=STORE.data.questions.filter(q=>q.chapter===c.id);
     const dn=qs.filter(q=>s_done(q.id)).length;
-    const pct=qs.length?Math.round(dn/qs.length*100):0;
+    const pct=qs.length?Math.min(100,Math.max(0,Math.round(dn/qs.length*100))):0;
     return `<div class="chapter-card" data-ch="${c.id}" style="border-left-color:${['#4f46e5','#0ea5e9','#10b981','#f59e0b','#ec4899','#8b5cf6'][c.id-1]}">
       <div class="ch-num">CHAPTER ${c.id}</div>
       <h3>${esc(c.name)}</h3><p>${esc(c.desc)}</p>
@@ -577,7 +593,7 @@ function renderKnowledge(){
     return `<div style="margin-bottom:26px"><h3 class="section-title"><span class="bar"></span>第${c.id}章 ${esc(c.name)}</h3>
     <div class="kp-grid">${kps.map(k=>{
       const m=d.mastery[k.id]||{right:0,total:0};
-      const pct=m.total?Math.round(m.right/m.total*100):0;
+      const pct=m.total?Math.min(100,Math.max(0,Math.round(m.right/m.total*100))):0;
       return `<div class="kp-card">
         <h4>${esc(k.name)} <span class="tag kp">${pct?pct+'%':'未练'}</span></h4>
         <div class="kp-summary">${mhtml(k.summary)}</div>
@@ -599,6 +615,8 @@ function renderRecite(){
   if(reciteIdx>=list.length) reciteIdx=0;
   const k=list[reciteIdx], d=STORE.data;
   const known=d.recite[k.id]==='known';
+  const knownCount=list.filter(item=>d.recite[item.id]==='known').length;
+  const recitePct=list.length?Math.min(100,Math.max(0,Math.round(knownCount/list.length*100))):0;
   $('#viewWrap').innerHTML = `<div class="page-head"><h2>背知识点</h2><p>点击卡片翻转查看详细内容，适合快速记忆核心考点</p></div>
   <div class="recite-wrap">
     <div class="flashcard ${reciteFlipped?'flipped':''}" id="flashcard">
@@ -622,8 +640,8 @@ function renderRecite(){
       <button class="btn btn-outline" id="rcUnknown">${d.recite[k.id]==='unknown'?'✕ 未掌握':'标记为未掌握'}</button>
     </div>
     <div style="margin-top:24px;font-size:13px;color:var(--muted)">
-      已掌握 ${Object.values(d.recite).filter(v=>v==='known').length} / ${list.length} 个知识点
-      <div class="progress-bar" style="margin-top:8px"><div class="progress-fill" style="width:${Math.round(Object.values(d.recite).filter(v=>v==='known').length/list.length*100)}%"></div></div>
+      已掌握 ${knownCount} / ${list.length} 个知识点
+      <div class="progress-bar" style="margin-top:8px"><div class="progress-fill" style="width:${recitePct}%"></div></div>
     </div>
   </div>`;
   $('#flashcard').addEventListener('click',()=>{ reciteFlipped=!reciteFlipped; renderRecite(); });
