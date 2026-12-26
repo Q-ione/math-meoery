@@ -10,6 +10,7 @@
   'use strict';
 
   const STORAGE_VERSION = 2;
+  const QM = root.QuestionModel || (typeof require === 'function' ? require('./question-model.js') : null);
   const DB_NAME = 'zsbk_math_db_v2';
   const DB_VERSION = 1;
   const PARTITIONS = ['wrong', 'mastery', 'recite', 'examHistory', 'aiGenerated'];
@@ -67,8 +68,13 @@
   function normalizeMain(data, defaults) {
     const def = isPlainObject(defaults) ? defaults : {};
     const src = isPlainObject(data) ? data : {};
+    const builtinQuestions = Array.isArray(def.questions) ? def.questions : [];
+    const rawQuestions = Array.isArray(src.questions) ? src.questions : builtinQuestions;
+    const questions = QM
+      ? QM.normalizeQuestions(rawQuestions, { builtinQuestions })
+      : clone(rawQuestions);
     const out = {
-      questions: Array.isArray(src.questions) ? clone(src.questions) : (Array.isArray(def.questions) ? clone(def.questions) : []),
+      questions,
       records: Array.isArray(src.records) ? clone(src.records) : [],
       wrong: isPlainObject(src.wrong) ? clone(src.wrong) : {},
       mastery: isPlainObject(src.mastery) ? clone(src.mastery) : {},
@@ -905,9 +911,12 @@
       },
 
       async saveBank(questions) {
+        const normalizedQuestions = QM
+          ? QM.normalizeQuestions(questions, { builtinQuestions })
+          : clone(questions);
         const expectedRev = revision;
         try {
-          const res = await backend.saveBank(questions, expectedRev);
+          const res = await backend.saveBank(normalizedQuestions, expectedRev);
           revision = res.revision;
           pending = pending.filter(p => !(p.type === 'bank' && p.expectedRev === expectedRev));
           broadcast('bank');
@@ -915,8 +924,8 @@
         } catch (e) {
           if (e && e.code === 'STORAGE_CONFLICT') throw e;
           const existing = pending.find(p => p.type === 'bank');
-          if (existing) existing.value = clone(questions);
-          else pending.push({ type: 'bank', value: clone(questions), expectedRev });
+          if (existing) existing.value = clone(normalizedQuestions);
+          else pending.push({ type: 'bank', value: clone(normalizedQuestions), expectedRev });
           throw e;
         }
       },

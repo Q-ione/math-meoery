@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const DataBackup = require('../js/data-backup.js');
+const QM = require('../js/question-model.js');
 const BankMigrate = require('../js/bank-migrate.js');
 
 const KEYS = DataBackup.KEYS;
@@ -198,7 +199,7 @@ test('导出：带 schemaVersion，覆盖全部学习数据，排除 API Key 与
   assert.deepEqual(payload.data.recite, mainFull().recite);
   assert.deepEqual(payload.data.examHistory, mainFull().examHistory);
   assert.deepEqual(payload.data.aiGenerated, mainFull().aiGenerated);
-  assert.deepEqual(payload.data.customQuestions, [CUSTOM]);
+  assert.deepEqual(payload.data.customQuestions, [QM.normalizeQuestion(CUSTOM, { builtinQuestions: BUILTIN })]);
   assert.equal(payload.data.questions, undefined);
   assert.equal(payload.data.settings.theme, 'dark');
   assert.equal(payload.data.settings.practiceCount, 20);
@@ -442,7 +443,7 @@ test('兼容旧导出格式：恢复主数据，保留当前 Key，历史/草稿
   const res = await DataBackup.importPayload(adapters, legacy);
   assert.equal(res.legacy, true);
   assert.equal(res.schemaVersion, 1);
-  assert.deepEqual(res.mainData.questions, legacy.data.questions);
+  assert.deepEqual(res.mainData.questions, QM.normalizeQuestions(legacy.data.questions, { builtinQuestions: BUILTIN }));
   assert.deepEqual(res.mainData.records, legacy.data.records);
   assert.deepEqual(res.mainData.wrong, legacy.data.wrong);
   assert.deepEqual(res.mainData.mastery, legacy.data.mastery);
@@ -460,10 +461,13 @@ test('兼容旧导出格式：恢复主数据，保留当前 Key，历史/草稿
   assert.deepEqual(scratchpad.snapshot(), beforeScratchState);
   assert.equal(storage.getItem('zsbk_math_backup'), beforeBackup);
 
-  // 旧版直接粘贴裸 data 对象也兼容
+  // 旧版直接粘贴裸 data 对象也兼容，且不删除当前已有自建题
   const rawLegacy = { questions: [clone(BUILTIN[0])], records: [] };
   const res2 = await DataBackup.importPayload(adapters, rawLegacy);
   assert.equal(res2.legacy, true);
-  assert.deepEqual(res2.mainData.questions, rawLegacy.questions);
+  const expectedLegacy2 = QM.normalizeQuestions(rawLegacy.questions, { builtinQuestions: BUILTIN })
+    .concat([QM.normalizeQuestion(CUSTOM, { builtinQuestions: BUILTIN })]);
+  assert.deepEqual(res2.mainData.questions, expectedLegacy2);
+  assert.ok(res2.mainData.questions.some(q => q.id === 'u1' && q.source === 'custom'));
   assert.deepEqual(res2.mainData.records, []);
 });

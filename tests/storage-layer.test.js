@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const MathStorage = require('../js/storage-layer.js');
 const BankMigrate = require('../js/bank-migrate.js');
 const DataBackup = require('../js/data-backup.js');
+const QM = require('../js/question-model.js');
 
 const KEYS = MathStorage.KEYS;
 const DBK = DataBackup.KEYS;
@@ -277,7 +278,7 @@ test('已迁移设备启动时清除设置中历史 OCR 配置与 Key，保留�
   assert.equal(res.migrated, false);
   assert.equal(res.backend, 'indexeddb');
   assert.equal(res.data.records.length, 1);
-  assert.deepEqual(res.data.questions, BUILTIN);
+  assert.deepEqual(res.data.questions, QM.normalizeQuestions(BUILTIN, { builtinQuestions: BUILTIN }));
   assert.equal(res.data.settings.theme, 'dark');
   assert.equal(res.data.settings.practiceCount, 30);
   assert.equal(res.data.settings.autoNext, true);
@@ -647,4 +648,229 @@ test('刷新后记录、错题、掌握度、成绩、自建题一致；导入/�
   const reopened = await store3.init();
   assert.equal(reopened.data.records.length, 0);
   assert.deepEqual(reopened.data.questions.map(q => q.id), ['q1', 'q2']);
+});
+
+test('自建题：新增/编辑保留原 ID/删除/来源标记/刷新一致', async () => {
+  const storage = createStorage({});
+  const backend = createMemoryBackend();
+  const store = makeStore(storage, { backend });
+  const first = await store.init();
+  assert.ok(first.data.questions.every(q => q.source === 'builtin'));
+  assert.ok(first.data.questions.every(q => q.fullScore === 4 && q.rubric === ''));
+
+  const custom = QM.normalizeQuestion({
+    id: 'u_custom_1', chapter: 2, kp: 'k7', type: 'solve', difficulty: 2,
+    stem: '求 f(x)=x² 的导数', answer: "f'(x)=2x",
+    analysis: '由幂函数求导公式：\n(xⁿ)′ = n·xⁿ⁻¹，故 f′(x)=2x。',
+    fullScore: 12, rubric: '写出求导公式 4 分\n结果正确 8 分', source: 'custom'
+  }, { builtinQuestions: BUILTIN });
+  const ai = QM.normalizeQuestion({
+    id: 'ai_custom_1', chapter: 1, kp: 'k1', type: 'fill', difficulty: 1,
+    stem: 'AI 题', answer: '1', analysis: 'AI 解析', source: 'ai'
+  }, { builtinQuestions: BUILTIN });
+  const qs = clone(first.data.questions).concat([custom, ai]);
+  await store.saveBank(qs);
+
+  // 刷新页面：从同一 IndexedDB 后端重新初始化
+  const store2 = makeStore(storage, { backend });
+  const reloaded = await store2.init();
+  const saved = reloaded.data.questions.find(q => q.id === 'u_custom_1');
+  assert.ok(saved);
+  assert.equal(saved.source, 'custom');
+  assert.equal(saved.fullScore, 12);
+  assert.equal(saved.rubric, '写出求导公式 4 分\n结果正确 8 分');
+  assert.equal(saved.analysis, '由幂函数求导公式：\n(xⁿ)′ = n·xⁿ⁻¹，故 f′(x)=2x。');
+  assert.equal(reloaded.data.questions.find(q => q.id === 'ai_custom_1').source, 'ai');
+  assert.equal(reloaded.data.questions.filter(q => q.source === 'builtin').length, 2);
+
+  // 编辑：保留原 ID，不生成新题或重复记录
+  const editedQs = clone(reloaded.data.questions);
+  const idx = editedQs.findIndex(q => q.id === 'u_custom_1');
+  editedQs[idx] = QM.normalizeQuestion({
+    ...editedQs[idx],
+    stem: '求 f(x)=x³ 的导数', answer: "f'(x)=3x²",
+    fullScore: 15, rubric: '新评分要点', analysis: '新解析\n第二行', source: 'custom'
+  }, { builtinQuestions: BUILTIN });
+  await store2.saveBank(editedQs);
+
+  const store3 = makeStore(storage, { backend });
+  const reloaded2 = await store3.init();
+  const matches = reloaded2.data.questions.filter(q => q.id === 'u_custom_1');
+  assert.equal(matches.length, 1);
+  assert.equal(matches[0].id, 'u_custom_1');
+  assert.equal(matches[0].stem, '求 f(x)=x³ 的导数');
+  assert.equal(matches[0].fullScore, 15);
+  assert.equal(matches[0].rubric, '新评分要点');
+  assert.equal(matches[0].analysis, '新解析\n第二行');
+  assert.equal(matches[0].source, 'custom');
+
+  // 删除后刷新仍不存在
+  await store3.saveBank(reloaded2.data.questions.filter(q => q.id !== 'u_custom_1'));
+  const store4 = makeStore(storage, { backend });
+  const reloaded3 = await store4.init();
+  assert.equal(reloaded3.data.questions.some(q => q.id === 'u_custom_1'), false);
+  assert.equal(reloaded3.data.questions.some(q => q.id === 'ai_custom_1'), true);
+});
+
+test('旧题库加载：缺少 fullScore/rubric/source 时补默认值，不删除旧题', async () => {
+  const storage = createStorage({
+    [KEYS.META]: JSON.stringify({ schemaVersion: 2, migrationDone: true, backend: 'indexeddb' }),
+    [KEYS.BANK_VER]: '3'
+  });
+  const backend = createMemoryBackend({
+    initial: {
+      questions: [
+        { id: 'q1', no: 1, chapter: 1, kp: 'k1', type: 'fill', difficulty: 1, stem: '旧题1', answer: '1', analysis: '析1' },
+        { id: 'q2', no: 2, chapter: 1, kp: 'k1', type: 'choice', difficulty: 2, stem: '旧题2', options: ['甲', '乙'], answer: 'A', analysis: '析2' },
+        { id: 'u_old', chapter: 3, kp: 'k11', type: 'solve', difficulty: 2, stem: '旧自建', answer: 'x', analysis: '旧解析' }
+      ],
+      records: [], wrong: {}, mastery: {}, recite: {}, examHistory: [], aiGenerated: []
+    }
+  });
+  const store = makeStore(storage, { backend });
+  const res = await store.init();
+  assert.equal(res.data.questions.length, 3);
+  const q1 = res.data.questions.find(q => q.id === 'q1');
+  const q2 = res.data.questions.find(q => q.id === 'q2');
+  const oldCustom = res.data.questions.find(q => q.id === 'u_old');
+  assert.equal(q1.source, 'builtin');
+  assert.equal(q1.fullScore, 4);
+  assert.equal(q1.rubric, '');
+  assert.equal(q2.source, 'builtin');
+  assert.deepEqual(q2.options, ['甲', '乙']);
+  assert.equal(oldCustom.source, 'custom');
+  assert.equal(oldCustom.fullScore, 10);
+  assert.equal(oldCustom.rubric, '');
+  assert.equal(oldCustom.analysis, '旧解析');
+});
+
+test('自建题全量导出→清空/恢复默认→导入字段完整，旧备份不删除或降级自建题', async () => {
+  const storage = createStorage({});
+  const backend = createMemoryBackend();
+  const store = makeStore(storage, { backend });
+  await store.init();
+
+  const custom = QM.normalizeQuestion({
+    id: 'u_custom_export', chapter: 2, kp: 'k7', type: 'solve', difficulty: 3,
+    stem: '求曲线 y=x² 在 x=1 处的切线方程', answer: 'y=2x−1',
+    analysis: '先求导数 y′=2x，再代入 x=1 得斜率 2。\n由点斜式得 y−1=2(x−1)，即 y=2x−1。',
+    fullScore: 14, rubric: '求导正确 6 分\n切线方程正确 8 分', source: 'custom'
+  }, { builtinQuestions: BUILTIN });
+  const customChoice = QM.normalizeQuestion({
+    id: 'u_custom_choice', chapter: 1, kp: 'k1', type: 'choice', difficulty: 2,
+    stem: '下列函数中定义域为 R 的是（ ）', options: ['y=1/x', 'y=√x', 'y=x²+1', 'y=ln x'],
+    answer: 'C', analysis: 'x²+1 对任意实数都有意义，定义域为 R。', source: 'custom'
+  }, { builtinQuestions: BUILTIN });
+  const qs = clone((await store.loadMainData()).questions).concat([custom, customChoice]);
+  await store.saveBank(qs);
+
+  const historyState = { version: 1, papers: [], attempts: [], meta: {} };
+  const historyAdapter = {
+    async exportData() { return clone(historyState); },
+    async replaceAll(next) { Object.assign(historyState, clone(next)); },
+    async clearAll() { historyState.version = 1; historyState.papers = []; historyState.attempts = []; historyState.meta = {}; }
+  };
+  let scratchState = null;
+  const scratchAdapter = {
+    getState() { return clone(scratchState); },
+    restoreState(next) { scratchState = clone(next); },
+    clearDraft() { scratchState = null; }
+  };
+  const adapters = {
+    storage,
+    mainStore: store,
+    history: historyAdapter,
+    scratchpad: scratchAdapter,
+    defaults: () => clone(DEFAULTS),
+    builtinQuestions: BUILTIN,
+    bankVersion: 3
+  };
+
+  const payload = await DataBackup.createExport(adapters);
+  const exported = payload.data.customQuestions.find(q => q.id === 'u_custom_export');
+  assert.ok(exported);
+  assert.equal(exported.source, 'custom');
+  assert.equal(exported.fullScore, 14);
+  assert.equal(exported.rubric, '求导正确 6 分\n切线方程正确 8 分');
+  assert.equal(exported.analysis, '先求导数 y′=2x，再代入 x=1 得斜率 2。\n由点斜式得 y−1=2(x−1)，即 y=2x−1。');
+  assert.equal(exported.answer, 'y=2x−1');
+  assert.equal(exported.options, null);
+  const exportedChoice = payload.data.customQuestions.find(q => q.id === 'u_custom_choice');
+  assert.ok(exportedChoice);
+  assert.deepEqual(exportedChoice.options, ['y=1/x', 'y=√x', 'y=x²+1', 'y=ln x']);
+  assert.equal(exportedChoice.answer, 'C');
+  assert.equal(exportedChoice.analysis, 'x²+1 对任意实数都有意义，定义域为 R。');
+  assert.equal(exportedChoice.source, 'custom');
+  assert.equal(exportedChoice.fullScore, 4);
+  assert.equal(exportedChoice.rubric, '');
+  assert.ok(!JSON.stringify(payload).includes('secret-api'));
+
+  // 清空学习数据保留自建题
+  await DataBackup.clearLearningData(adapters);
+  const afterClear = await store.loadMainData();
+  assert.ok(afterClear.questions.some(q => q.id === 'u_custom_export' && q.rubric === '求导正确 6 分\n切线方程正确 8 分'));
+
+  // 恢复默认清除自建题，再导入备份恢复完整字段
+  await DataBackup.resetAllDefaults(adapters);
+  const afterReset = await store.loadMainData();
+  assert.equal(afterReset.questions.some(q => q.id === 'u_custom_export'), false);
+  assert.equal(afterReset.questions.filter(q => q.source === 'builtin').length, 2);
+
+  await DataBackup.importPayload(adapters, payload);
+  const afterImport = await store.loadMainData();
+  const restored = afterImport.questions.find(q => q.id === 'u_custom_export');
+  assert.ok(restored);
+  assert.equal(restored.source, 'custom');
+  assert.equal(restored.fullScore, 14);
+  assert.equal(restored.rubric, '求导正确 6 分\n切线方程正确 8 分');
+  assert.equal(restored.analysis, '先求导数 y′=2x，再代入 x=1 得斜率 2。\n由点斜式得 y−1=2(x−1)，即 y=2x−1。');
+  const restoredChoice = afterImport.questions.find(q => q.id === 'u_custom_choice');
+  assert.ok(restoredChoice);
+  assert.deepEqual(restoredChoice.options, ['y=1/x', 'y=√x', 'y=x²+1', 'y=ln x']);
+  assert.equal(restoredChoice.answer, 'C');
+  assert.equal(restoredChoice.source, 'custom');
+  assert.equal(afterImport.questions.filter(q => q.source === 'builtin').length, 2);
+
+  // 旧版 schemaVersion 2 备份缺少新字段：不删除、不覆盖当前已有自建题
+  const oldPayload = clone(payload);
+  oldPayload.data.customQuestions = [{
+    id: 'u_custom_export', chapter: 2, kp: 'k7', type: 'solve', difficulty: 3,
+    stem: '旧备份题干', answer: '旧备份答案', analysis: '旧备份解析'
+  }];
+  await DataBackup.importPayload(adapters, oldPayload);
+  const afterOld = await store.loadMainData();
+  const mergedOld = afterOld.questions.find(q => q.id === 'u_custom_export');
+  assert.ok(mergedOld);
+  assert.equal(mergedOld.stem, '求曲线 y=x² 在 x=1 处的切线方程');
+  assert.equal(mergedOld.fullScore, 14);
+  assert.equal(mergedOld.rubric, '求导正确 6 分\n切线方程正确 8 分');
+  assert.equal(mergedOld.source, 'custom');
+
+  // 旧版完整题库备份不含自建题或字段较旧：不删除、不覆盖已有自建题
+  const legacy = {
+    app: 'zsbk-math-quiz', version: 1,
+    data: {
+      questions: [clone(BUILTIN[0]), {
+        id: 'u_custom_export', chapter: 2, kp: 'k7', type: 'solve', difficulty: 3,
+        stem: '旧版完整备份题干', answer: '旧版答案', analysis: '旧版解析'
+      }],
+      records: []
+    }
+  };
+  await DataBackup.importPayload(adapters, legacy);
+  const afterLegacy = await store.loadMainData();
+  const kept = afterLegacy.questions.find(q => q.id === 'u_custom_export');
+  assert.ok(kept);
+  assert.equal(kept.fullScore, 14);
+  assert.equal(kept.rubric, '求导正确 6 分\n切线方程正确 8 分');
+  assert.equal(kept.source, 'custom');
+  assert.ok(afterLegacy.questions.some(q => q.id === 'q1' && q.source === 'builtin'));
+
+  const legacyWithoutCustom = {
+    app: 'zsbk-math-quiz', version: 1,
+    data: { questions: [clone(BUILTIN[0])], records: [] }
+  };
+  await DataBackup.importPayload(adapters, legacyWithoutCustom);
+  const afterLegacy2 = await store.loadMainData();
+  assert.ok(afterLegacy2.questions.some(q => q.id === 'u_custom_export' && q.rubric === '求导正确 6 分\n切线方程正确 8 分'));
 });

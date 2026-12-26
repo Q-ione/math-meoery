@@ -9,6 +9,7 @@
 
   const BACKUP_KEY = 'zsbk_math_backup';
   const CORRUPT_BACKUP_KEY = 'zsbk_math_corrupt_backup';
+  const QM = root.QuestionModel || (typeof require === 'function' ? require('./question-model.js') : null);
 
   function isPlainObject(v) {
     return v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -95,8 +96,12 @@
     Object.keys(def).forEach(k => { out[k] = safeClone(def[k]); });
     Object.keys(src).forEach(k => { if (src[k] !== undefined) out[k] = safeClone(src[k]); });
 
-    if (Array.isArray(src.questions)) out.questions = src.questions.filter(hasUsableId).map(safeClone);
-    else out.questions = Array.isArray(def.questions) ? safeClone(def.questions) : [];
+    const builtinQuestions = Array.isArray(def.questions) ? def.questions : [];
+    if (Array.isArray(src.questions)) {
+      out.questions = QM ? QM.normalizeQuestions(src.questions.filter(hasUsableId), { builtinQuestions }) : src.questions.filter(hasUsableId).map(safeClone);
+    } else {
+      out.questions = QM ? QM.normalizeQuestions(builtinQuestions, { builtinQuestions }) : safeClone(builtinQuestions);
+    }
 
     out.records = Array.isArray(src.records)
       ? src.records.filter(isPlainObject).map(safeClone)
@@ -141,8 +146,10 @@
   }
   function isCustomQuestion(q, newById) {
     if (!hasUsableId(q)) return false;
+    if (q.source === 'custom' || q.source === 'ai') return true;
+    if (q.source === 'builtin') return false;
     const id = idKey(q.id);
-    if (/^[uia]/i.test(id)) return true; // 沿用现有自建/导入/AI 题 ID 约定
+    if (/^[ui]|^ai/i.test(id)) return true; // 兼容旧版自建/导入/AI 题 ID 约定
     if (newById.has(id)) return false;
     if (noKey(q) !== null) return false;
     if (/^q\d+$/i.test(id)) return false;
@@ -160,8 +167,10 @@
     return null;
   }
   function mergeQuestions(oldQuestions, newQuestions) {
-    const newQs = (Array.isArray(newQuestions) ? newQuestions : []).filter(hasUsableId).map(safeClone);
-    const oldQs = (Array.isArray(oldQuestions) ? oldQuestions : []).filter(hasUsableId);
+    const rawNew = (Array.isArray(newQuestions) ? newQuestions : []).filter(hasUsableId);
+    const newQs = QM ? QM.normalizeQuestions(rawNew, { builtinQuestions: rawNew }) : rawNew.map(safeClone);
+    const rawOld = (Array.isArray(oldQuestions) ? oldQuestions : []).filter(hasUsableId);
+    const oldQs = QM ? rawOld.map(q => QM.normalizeQuestion(q, { builtinQuestions: rawNew })).filter(Boolean) : rawOld;
     const idx = buildNewIndex(newQs);
     const mapping = new Map();
     const unmappedOldIds = [];
@@ -180,7 +189,9 @@
       if (target) mapping.set(oldId, target);
       else unmappedOldIds.push(oldId);
     });
-    const questions = newQs.concat(customQuestions);
+    const questions = QM
+      ? QM.normalizeQuestions(newQs.concat(customQuestions), { builtinQuestions: rawNew })
+      : newQs.concat(customQuestions);
     // 当前题库中的 ID 至少保持自身映射（含保留的自建题）
     questions.forEach(q => {
       const id = idKey(q.id);

@@ -8,6 +8,7 @@
   'use strict';
 
   const SCHEMA_VERSION = 2;
+  const QM = root.QuestionModel || (typeof require === 'function' ? require('./question-model.js') : null);
   const KEYS = {
     MAIN: 'zsbk_math_v1',
     DRAFT: 'zsbk_exam_draft_v1',
@@ -69,19 +70,24 @@
   }
 
   function extractCustomQuestions(questions, builtinQuestions) {
-    const builtinIds = new Set((Array.isArray(builtinQuestions) ? builtinQuestions : []).map(q => String(q.id)));
+    const builtinList = Array.isArray(builtinQuestions) ? builtinQuestions : [];
+    const builtinIds = new Set(builtinList.map(q => String(q.id)));
     const out = [];
     const seen = new Set();
     (Array.isArray(questions) ? questions : []).forEach(q => {
       if (!isPlainObject(q) || q.id === undefined || q.id === null || String(q.id) === '') return;
       const id = String(q.id);
       if (seen.has(id)) return;
+      const norm = QM
+        ? QM.normalizeQuestion(q, { builtinIds, builtinQuestions: builtinList })
+        : safeClone(q);
+      if (!norm) return;
       const hasNo = q.no !== undefined && q.no !== null && String(q.no).trim() !== '';
-      const isCustom = /^[uia]/i.test(id) ||
+      const isCustom = norm.source === 'custom' || norm.source === 'ai' ||
         (!builtinIds.has(id) && !hasNo && !/^q\d+$/i.test(id));
       if (!isCustom) return;
       seen.add(id);
-      out.push(safeClone(q));
+      out.push(norm);
     });
     return out;
   }
@@ -228,50 +234,104 @@
     return settings;
   }
 
-  function mergeCustomQuestions(currentQuestions, importedCustom, builtinIds) {
+  function getBuiltinList(adapters, defaults) {
+    if (Array.isArray(adapters.builtinQuestions)) return adapters.builtinQuestions;
+    const d = isPlainObject(defaults) ? defaults : getDefaults(adapters);
+    return Array.isArray(d.questions) ? d.questions : [];
+  }
+
+  function mergeCustomQuestions(currentQuestions, importedCustom, builtinIds, builtinQuestions) {
+    const builtinList = Array.isArray(builtinQuestions) ? builtinQuestions : [];
+    const normOpts = { builtinIds, builtinQuestions: builtinList };
     const out = (Array.isArray(currentQuestions) ? currentQuestions : [])
-      .filter(isPlainObject).map(safeClone);
+      .filter(isPlainObject)
+      .map(q => (QM ? QM.normalizeQuestion(q, normOpts) : safeClone(q)))
+      .filter(Boolean);
     const index = new Map();
     out.forEach((q, i) => {
       if (q.id !== undefined && q.id !== null) index.set(String(q.id), i);
     });
-    (Array.isArray(importedCustom) ? importedCustom : []).forEach(q => {
-      if (!isPlainObject(q) || q.id === undefined || q.id === null || String(q.id) === '') return;
-      const id = String(q.id);
-      if (builtinIds.has(id)) return; // 不覆盖当前内置题
-      if (index.has(id)) out[index.get(id)] = safeClone(q);
-      else {
+    let skipped = 0;
+    (Array.isArray(importedCustom) ? importedCustom : []).forEach(raw => {
+      if (!isPlainObject(raw) || raw.id === undefined || raw.id === null || String(raw.id) === '') {
+        skipped++;
+        return;
+      }
+      const id = String(raw.id);
+      if (builtinIds.has(id)) { skipped++; return; } // 不覆盖当前内置题
+      let norm = QM ? QM.normalizeQuestion(raw, normOpts) : safeClone(raw);
+      if (!norm || norm.source === 'builtin') { skipped++; return; }
+      if (QM) {
+        const v = QM.validateQuestion(norm, { checkKpChapter: false });
+        if (!v.ok) { skipped++; return; }
+      }
+      if (index.has(id)) {
+        // 旧版备份缺少新字段时，不覆盖当前已有自建题（避免旧备份删除或降级现有自建题）
+        const cur = out[index.get(id)];
+        if (cur && (cur.source === 'custom' || cur.source === 'ai')) {
+          const hasFull = Object.prototype.hasOwnProperty.call(raw, 'fullScore');
+          const hasRubric = Object.prototype.hasOwnProperty.call(raw, 'rubric');
+          const hasSource = Object.prototype.hasOwnProperty.call(raw, 'source');
+          if (!hasFull || !hasRubric || !hasSource) return;
+        }
+        out[index.get(id)] = norm;
+      } else {
         index.set(id, out.length);
-        out.push(safeClone(q));
+        out.push(norm);
       }
     });
-    return out;
+    return { questions: out, skipped };
   }
 
   async function buildLegacyMain(adapters, data) {
     const current = await getCurrentMainDataAsync(adapters);
     const next = getDefaults(adapters);
+    const builtinList = getBuiltinList(adapters, next);
+    const builtinIds = new Set(builtinList.map(q => String(q.id)));
+    const normOpts = { builtinIds, builtinQuestions: builtinList };
     ['records', 'wrong', 'mastery', 'recite', 'examHistory', 'aiGenerated'].forEach(k => {
       if (data[k] !== undefined) next[k] = safeClone(data[k]);
     });
-    next.questions = safeClone(data.questions);
+    const importedRaw = Array.isArray(data.questions)
+      ? data.questions.filter(q => isPlainObject(q) && q.id !== undefined && q.id !== null && String(q.id) !== '')
+      : [];
+    const base = QM ? QM.normalizeQuestions(importedRaw, normOpts) : importedRaw.map(safeClone);
+    const baseIndex = new Map();
+    base.forEach((q, i) => baseIndex.set(String(q.id), i));
+    let skipped = 0;
+    // 旧备份以完整题库形式导出：保留当前所有自建题，不因旧备份缺失/字段较旧而删除或降级
+    const currentQuestions = Array.isArray(current.questions) ? current.questions : [];
+    currentQuestions.forEach(q => {
+      if (!isPlainObject(q) || q.id === undefined || q.id === null || String(q.id) === '') return;
+      const norm = QM ? QM.normalizeQuestion(q, normOpts) : safeClone(q);
+      if (!norm || (norm.source !== 'custom' && norm.source !== 'ai')) return;
+      const id = String(norm.id);
+      if (baseIndex.has(id)) base[baseIndex.get(id)] = norm;
+      else {
+        baseIndex.set(id, base.length);
+        base.push(norm);
+      }
+    });
+    if (!base.length && importedRaw.length) skipped = importedRaw.length;
+    next.questions = base;
     if (isPlainObject(data.settings)) {
       next.settings = preserveSecretKeys(current.settings, data.settings, next.settings);
     } else if (isPlainObject(current.settings)) {
       next.settings = preserveSecretKeys(current.settings, current.settings, next.settings);
     }
-    return next;
+    return { main: next, skippedCustom: skipped };
   }
 
   async function buildNewMain(adapters, payload) {
     const current = await getCurrentMainDataAsync(adapters);
     const next = getDefaults(adapters);
+    const builtinList = getBuiltinList(adapters, next);
+    const builtinIds = new Set(builtinList.map(q => String(q.id)));
     const currentQuestions = Array.isArray(current.questions) && current.questions.length
       ? safeClone(current.questions)
       : (Array.isArray(next.questions) ? safeClone(next.questions) : []);
-    const builtinIds = new Set((Array.isArray(adapters.builtinQuestions) ? adapters.builtinQuestions : [])
-      .map(q => String(q.id)));
-    next.questions = mergeCustomQuestions(currentQuestions, payload.data.customQuestions, builtinIds);
+    const merged = mergeCustomQuestions(currentQuestions, payload.data.customQuestions, builtinIds, builtinList);
+    next.questions = merged.questions;
     next.records = safeClone(payload.data.records);
     next.wrong = safeClone(payload.data.wrong);
     next.mastery = safeClone(payload.data.mastery);
@@ -279,7 +339,7 @@
     next.examHistory = safeClone(payload.data.examHistory);
     next.aiGenerated = safeClone(payload.data.aiGenerated);
     next.settings = preserveSecretKeys(current.settings, payload.data.settings, next.settings);
-    return next;
+    return { main: next, skippedCustom: merged.skipped };
   }
 
   /* ---------- 快照与回滚 ---------- */
@@ -370,12 +430,13 @@
     }
     return runWithRollback(a, async () => {
       if (validated.legacy) {
-        const nextMain = await buildLegacyMain(a, validated.payload.data);
-        await writeMainData(a, nextMain);
-        return { legacy: true, schemaVersion: 1, mainData: nextMain, scratchpad: undefined };
+        const built = await buildLegacyMain(a, validated.payload.data);
+        await writeMainData(a, built.main);
+        return { legacy: true, schemaVersion: 1, mainData: built.main, skippedCustom: built.skippedCustom, scratchpad: undefined };
       }
       const p = validated.payload;
-      const nextMain = await buildNewMain(a, p);
+      const built = await buildNewMain(a, p);
+      const nextMain = built.main;
       const draftStore = normalizeDraftStore(p.drafts);
       const scratchpad = isPlainObject(p.scratchpad) ? safeClone(p.scratchpad) : null;
       await writeMainData(a, nextMain);
@@ -399,6 +460,7 @@
         legacy: false,
         schemaVersion: SCHEMA_VERSION,
         mainData: nextMain,
+        skippedCustom: built.skippedCustom,
         drafts: draftStore,
         scratchpad
       };

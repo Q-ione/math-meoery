@@ -16,8 +16,11 @@ const STORE = {
   key: 'zsbk_math_v1',
   data: null,
   defaults(){
+    const builtin = window.QuestionModel
+      ? window.QuestionModel.normalizeQuestions(QUESTION_BANK, { builtinQuestions: QUESTION_BANK })
+      : QUESTION_BANK.map(q => ({...q}));
     return {
-      questions: QUESTION_BANK.map(q => ({...q})),  // 题库（可增删改）
+      questions: builtin,  // 题库（可增删改）
       records: [],        // 做题记录 {qid, correct, ts, mode}
       wrong: {},          // 错题本 {qid: {count, lastTs, chapter, kp}}
       mastery: {},        // 知识点掌握 {kpId: {right, total}}
@@ -1336,53 +1339,88 @@ async function submitExam(){
 /* ============================================================
  * 视图 9：题库管理
  * ============================================================ */
-let bankFilter={ch:'all',type:'all',kw:''};
+let bankFilter={ch:'all',type:'all',source:'all',kw:''};
+function questionSource(q){
+  if(q && (q.source==='custom'||q.source==='ai'||q.source==='builtin')) return q.source;
+  return window.QuestionModel ? QuestionModel.inferSource(q, new Set(QUESTION_BANK.map(x=>String(x.id)))) : 'builtin';
+}
+function sourceLabel(src){ return src==='custom'?'自建题':src==='ai'?'AI 题':'内置'; }
 function renderBank(){
   const d=STORE.data;
-  $('#viewWrap').innerHTML = `<div class="page-head"><h2>题库管理</h2><p>共 ${d.questions.length} 道题，支持增删改查、导入导出</p></div>
+  const sources = d.questions.map(questionSource);
+  const customCount = sources.filter(s=>s==='custom').length;
+  const aiCount = sources.filter(s=>s==='ai').length;
+  const builtinCount = sources.filter(s=>s==='builtin').length;
+  $('#viewWrap').innerHTML = `<div class="page-head"><h2>题库管理</h2><p>共 ${d.questions.length} 道题（内置 ${builtinCount} · 自建 ${customCount} · AI ${aiCount}），支持增删改查、导入导出</p></div>
   <div class="filter-bar">
     <select id="bCh"><option value="all">全部章节</option>${CHAPTERS.map(c=>`<option value="${c.id}" ${bankFilter.ch==c.id?'selected':''}>第${c.id}章</option>`).join('')}</select>
     <select id="bType"><option value="all">全部题型</option><option value="choice" ${bankFilter.type==='choice'?'selected':''}>选择题</option><option value="fill" ${bankFilter.type==='fill'?'selected':''}>填空题</option><option value="solve" ${bankFilter.type==='solve'?'selected':''}>解答题</option></select>
-    <input type="text" id="bKw" placeholder="搜索题干关键词" value="${esc(bankFilter.kw)}" style="min-width:200px">
+    <select id="bSource"><option value="all">全部来源</option><option value="custom" ${bankFilter.source==='custom'?'selected':''}>自建题</option><option value="ai" ${bankFilter.source==='ai'?'selected':''}>AI 题</option><option value="builtin" ${bankFilter.source==='builtin'?'selected':''}>内置题</option></select>
+    <input type="text" id="bKw" placeholder="搜索题干/答案/解析/知识点" value="${esc(bankFilter.kw)}" style="min-width:200px">
     <div class="spacer"></div>
     <button class="btn btn-primary btn-sm" id="bAdd">+ 新增题目</button>
     <button class="btn btn-outline btn-sm" id="bImport">导入</button>
     <button class="btn btn-outline btn-sm" id="bExport">导出</button>
     <button class="btn btn-danger btn-sm" id="bReset">重置题库</button>
   </div>
-  <div class="table-wrap"><table><thead><tr><th>章</th><th>题型</th><th>题干</th><th>答案</th><th>知识点</th><th>难度</th><th>操作</th></tr></thead><tbody id="bBody"></tbody></table></div>`;
+  <div class="table-wrap"><table><thead><tr><th>章</th><th>题型</th><th>来源</th><th>题干</th><th>答案</th><th>知识点</th><th>难度</th><th>操作</th></tr></thead><tbody id="bBody"></tbody></table></div>`;
   const draw=()=>{
-    let list=d.questions.filter(q=>(bankFilter.ch==='all'||q.chapter==bankFilter.ch)&&(bankFilter.type==='all'||q.type===bankFilter.type)&&(!bankFilter.kw||q.stem.includes(bankFilter.kw)));
-    $('#bBody').innerHTML=list.length?list.map(q=>`<tr>
-      <td>${q.chapter}</td><td>${q.type==='choice'?'选择':q.type==='solve'?'解答':'填空'}</td>
+    const kw = String(bankFilter.kw||'').trim().toLowerCase();
+    let list=d.questions.filter(q=>{
+      const src=questionSource(q);
+      if(bankFilter.ch!=='all' && q.chapter!=bankFilter.ch) return false;
+      if(bankFilter.type!=='all' && q.type!==bankFilter.type) return false;
+      if(bankFilter.source!=='all' && src!==bankFilter.source) return false;
+      if(!kw) return true;
+      const hay=[q.stem,q.answer,q.analysis].concat(Array.isArray(q.options)?q.options:[]).concat([kpName(q.kp)]).join('\n').toLowerCase();
+      return hay.includes(kw);
+    });
+    $('#bBody').innerHTML=list.length?list.map(q=>{
+      const src=questionSource(q);
+      const srcStyle=src==='custom'?'color:var(--primary);border-color:var(--primary)':src==='ai'?'color:#7c3aed;border-color:#7c3aed':'';
+      const typeText=q.type==='choice'?'选择':q.type==='solve'?'解答':'填空';
+      const extra=q.type==='solve'?`<div style="font-size:11px;color:var(--muted)">满分 ${Number(q.fullScore)>0?q.fullScore:10} 分${q.rubric?' · 有评分要点':''}</div>`:'';
+      return `<tr>
+      <td>${q.chapter}</td><td>${typeText}${extra}</td>
+      <td><span class="tag" style="${srcStyle}">${sourceLabel(src)}</span></td>
       <td><div class="cell-stem" title="${esc(q.stem)}">${mhtml(q.stem)}</div></td>
       <td><b style="color:var(--primary)">${mhtml(q.answer)}</b></td>
       <td>${esc(kpName(q.kp))}</td><td><span class="tag diff-${q.difficulty}">${diffText[q.difficulty]}</span></td>
-      <td><button class="btn btn-outline btn-sm" data-edit="${q.id}">编辑</button> <button class="btn btn-danger btn-sm" data-delete="${q.id}">删</button></td>
-    </tr>`).join(''):'<tr><td colspan="7" style="text-align:center;padding:30px;color:var(--muted)">没有符合条件的题目</td></tr>';
+      <td><button class="btn btn-outline btn-sm" data-edit="${esc(String(q.id))}">编辑</button> <button class="btn btn-danger btn-sm" data-delete="${esc(String(q.id))}">删</button></td>
+    </tr>`;
+    }).join(''):'<tr><td colspan="8" style="text-align:center;padding:30px;color:var(--muted)">没有符合条件的题目</td></tr>';
     $$('[data-edit]').forEach(b=>b.addEventListener('click',()=>openQuestionForm(b.dataset.edit)));
     $$('[data-delete]').forEach(b=>b.addEventListener('click', async ()=>{
-      if(!confirm('确定删除这道题吗？'))return;
-      d.questions=d.questions.filter(q=>q.id!==b.dataset.delete);
+      const id=b.dataset.delete;
+      const target=d.questions.find(q=>String(q.id)===String(id));
+      if(!target) return;
+      const src=questionSource(target);
+      const msg=src==='custom'?'确定删除这道自建题吗？删除后该题将从题库移除且无法恢复。'
+        :src==='ai'?'确定删除这道 AI 题吗？删除后该题将从题库移除且无法恢复。'
+        :'确定删除这道内置题吗？删除后该题将不再显示，可通过重置题库恢复。';
+      if(!confirm(msg))return;
+      d.questions=d.questions.filter(q=>String(q.id)!==String(id));
       updateBadges(); draw();
       try{
         await STORE.saveBank();
         updateSaveStatus();
-        toast('已删除','success');
+        toast(src==='custom'?'自建题已删除':'已删除','success');
       }catch(err){ handleSaveError(err,'题库保存失败'); }
     }));
   };
   draw();
   $('#bCh').addEventListener('change',e=>{bankFilter.ch=e.target.value;draw();});
   $('#bType').addEventListener('change',e=>{bankFilter.type=e.target.value;draw();});
+  $('#bSource').addEventListener('change',e=>{bankFilter.source=e.target.value;draw();});
   $('#bKw').addEventListener('input',e=>{bankFilter.kw=e.target.value;draw();});
   $('#bAdd').addEventListener('click',()=>openQuestionForm(null));
   $('#bExport').addEventListener('click',exportBank);
   $('#bImport').addEventListener('click',importBank);
   $('#bReset').addEventListener('click',()=>{
-    modal('重置题库',`<p>将题库恢复为初始 ${QUESTION_BANK.length} 道真题，你的做题记录和错题会保留；自行新增、导入或 AI 保存的题目将被清除。确定吗？</p>`,'<button class="btn btn-outline" data-close>取消</button><button class="btn btn-danger" id="confirmReset">确认重置</button>');
+    modal('重置题库',`<p>将题库恢复为初始 ${QUESTION_BANK.length} 道内置题，你的做题记录和错题会保留；自行新增、导入或 AI 保存的题目（包括自建题）将被清除。确定吗？</p>`,'<button class="btn btn-outline" data-close>取消</button><button class="btn btn-danger" id="confirmReset">确认重置</button>');
     $('#confirmReset').addEventListener('click', async ()=>{
-      const d=STORE.data; d.questions=QUESTION_BANK.map(q=>({...q}));
+      const d=STORE.data; d.questions=STORE.defaults().questions;
+      bankFilter={ch:'all',type:'all',source:'all',kw:''};
       closeModal(); renderBank(); updateBadges();
       try{
         await STORE.saveBank();
@@ -1394,34 +1432,124 @@ function renderBank(){
 }
 function openQuestionForm(qid){
   const q=qid?getQuestion(qid):null;
+  if(qid && !q){ toast('未找到该题目','error'); return; }
   const isEdit=!!q;
+  const qm=window.QuestionModel;
+  const builtinSet=new Set(QUESTION_BANK.map(x=>String(x.id)));
+  const initCh=q?q.chapter:1;
+  const initType=q?q.type:'choice';
+  const initOpts=q&&Array.isArray(q.options)?q.options.slice(0,4):[];
+  const initOptCount=(initType==='choice'&&initOpts.length>=2&&initOpts.length<=4)?initOpts.length:4;
+  const initAns=q&&q.answer?String(q.answer).trim().toUpperCase():'A';
+  const initAnalysis=(q&&q.analysis&&q.analysis!=='暂无解析')?q.analysis:'';
   const bodyHtml=`<div class="form-grid">
-    <div class="field"><label>章节 <span class="req">*</span></label><select id="fCh">${CHAPTERS.map(c=>`<option value="${c.id}" ${q&&q.chapter==c.id?'selected':''}>第${c.id}章 ${c.name}</option>`).join('')}</select></div>
-    <div class="field"><label>题型</label><select id="fType"><option value="choice" ${q&&q.type==='choice'?'selected':''}>选择题</option><option value="fill" ${q&&q.type==='fill'?'selected':''}>填空题</option><option value="solve" ${q&&q.type==='solve'?'selected':''}>解答题</option></select></div>
-    <div class="field"><label>知识点</label><select id="fKp">${KNOWLEDGE_POINTS.map(k=>`<option value="${k.id}" ${q&&q.kp===k.id?'selected':''}>${esc(k.name)}</option>`).join('')}</select></div>
-    <div class="field"><label>难度</label><select id="fDiff"><option value="1" ${q&&q.difficulty==1?'selected':''}>基础</option><option value="2" ${!q||q.difficulty==2?'selected':''}>中等</option><option value="3" ${q&&q.difficulty==3?'selected':''}>较难</option></select></div>
+    <div class="field"><label>章节 <span class="req">*</span></label><select id="fCh">${CHAPTERS.map(c=>`<option value="${c.id}" ${initCh==c.id?'selected':''}>第${c.id}章 ${c.name}</option>`).join('')}</select></div>
+    <div class="field"><label>题型 <span class="req">*</span></label><select id="fType"><option value="choice" ${initType==='choice'?'selected':''}>选择题</option><option value="fill" ${initType==='fill'?'selected':''}>填空题</option><option value="solve" ${initType==='solve'?'selected':''}>解答题</option></select></div>
+    <div class="field"><label>知识点 <span class="req">*</span></label><select id="fKp"></select></div>
+    <div class="field"><label>难度 <span class="req">*</span></label><select id="fDiff"><option value="1" ${q&&q.difficulty==1?'selected':''}>基础</option><option value="2" ${!q||q.difficulty==2?'selected':''}>中等</option><option value="3" ${q&&q.difficulty==3?'selected':''}>较难</option></select></div>
   </div>
   <div class="field"><label>题干 <span class="req">*</span></label><textarea id="fStem" placeholder="输入题目内容">${q?esc(q.stem):''}</textarea></div>
-  <div class="field" id="optField"><label>选项（每行一个，如 A. xxx）</label><textarea id="fOpts" placeholder="A. 选项一&#10;B. 选项二&#10;C. 选项三&#10;D. 选项四">${q&&q.options?q.options.map((o,i)=>'ABCD'[i]+'. '+o).join('\n'):''}</textarea></div>
-  <div class="field"><label>正确答案 <span class="req">*</span></label><input type="text" id="fAns" placeholder="选择题填 A/B/C/D，填空题填答案文本" value="${q?esc(q.answer):''}"></div>
-  <div class="field"><label>解析</label><textarea id="fAnalysis" placeholder="题目解析">${q?esc(q.analysis):''}</textarea></div>`;
+  <div id="choiceFields">
+    <div class="field"><label>选项数量（至少 2 个，默认 4 个）</label><select id="fOptCount"><option value="2" ${initOptCount===2?'selected':''}>2 个选项</option><option value="3" ${initOptCount===3?'selected':''}>3 个选项</option><option value="4" ${initOptCount===4?'selected':''}>4 个选项</option></select></div>
+    <div id="optInputs" class="form-grid"></div>
+    <div class="field"><label>正确答案 <span class="req">*</span></label><select id="fAnsChoice"></select></div>
+  </div>
+  <div class="field" id="textAnsField"><label>参考答案 <span class="req">*</span></label><textarea id="fAnsText" placeholder="填空题填最终答案，解答题填参考答案要点">${q&&q.type!=='choice'?esc(q.answer):''}</textarea></div>
+  <div id="solveFields">
+    <div class="field"><label>满分（分）<span class="req">*</span></label><input type="number" id="fFullScore" min="0.5" step="0.5" value="${q&&q.type==='solve'&&Number(q.fullScore)>0?q.fullScore:10}"></div>
+    <div class="field"><label>评分要点（可选，供自评时展示）</label><textarea id="fRubric" placeholder="可选，例如：写出定义式 3 分；求导正确 4 分；结论正确 3 分">${q?esc(q.rubric||''):''}</textarea></div>
+  </div>
+  <div class="field"><label>详细解析 <span class="req">*</span></label><textarea id="fAnalysis" placeholder="必填，支持纯文本、换行和数学符号（不能只填“暂无解析”）">${esc(initAnalysis)}</textarea></div>`;
   modal(isEdit?'编辑题目':'新增题目',bodyHtml,`<button class="btn btn-outline" data-close>取消</button><button class="btn btn-primary" id="fSave">保存</button>`,true);
-  const toggleOpts=()=>{ $('#optField').style.display=$('#fType').value==='choice'?'':'none'; };
-  $('#fType').addEventListener('change',toggleOpts); toggleOpts();
-  $('#fSave').addEventListener('click', async ()=>{
-    const stem=$('#fStem').value.trim(), ans=$('#fAns').value.trim();
-    if(!stem||!ans){toast('题干和答案为必填项','error');return;}
+  const renderKpOptions=(preferred)=>{
+    const ch=+$('#fCh').value;
+    const list=KNOWLEDGE_POINTS.filter(k=>Number(k.chapter)===ch);
+    const cur=preferred!==undefined?preferred:$('#fKp').value;
+    $('#fKp').innerHTML=list.map(k=>`<option value="${k.id}" ${k.id===cur?'selected':''}>${esc(k.name)}</option>`).join('');
+    if(list.length && !list.some(k=>k.id===cur)) $('#fKp').value=list[0].id;
+  };
+  const renderOptInputs=(count, vals, preferredAns)=>{
+    const prevVals='ABCD'.slice(0,count).split('').map((L,i)=>{
+      const el=$('#fOpt'+L);
+      return el?el.value:(vals&&vals[i]!==undefined?vals[i]:'');
+    });
+    $('#optInputs').innerHTML='ABCD'.slice(0,count).split('').map((L,i)=>`<div class="field"><label>选项 ${L}</label><input type="text" id="fOpt${L}" value="${esc(prevVals[i]||'')}" placeholder="选项 ${L} 内容"></div>`).join('');
+    const ansSel=$('#fAnsChoice');
+    const prevAns=preferredAns!==undefined?preferredAns:(ansSel.value||'A');
+    ansSel.innerHTML='ABCD'.slice(0,count).split('').map(L=>`<option value="${L}">${L}</option>`).join('');
+    ansSel.value='ABCD'.slice(0,count).includes(prevAns)?prevAns:'A';
+  };
+  const toggleType=()=>{
     const type=$('#fType').value;
-    let options=null;
+    $('#choiceFields').style.display=type==='choice'?'':'none';
+    $('#textAnsField').style.display=type==='choice'?'none':'';
+    $('#solveFields').style.display=type==='solve'?'':'none';
+  };
+  renderKpOptions(q?q.kp:undefined);
+  renderOptInputs(initOptCount, initOpts, initAns);
+  toggleType();
+  $('#fCh').addEventListener('change',()=>renderKpOptions());
+  $('#fType').addEventListener('change',toggleType);
+  $('#fOptCount').addEventListener('change',e=>{
+    const count=Math.max(2,Math.min(4,parseInt(e.target.value,10)||4));
+    renderOptInputs(count, undefined, $('#fAnsChoice').value);
+  });
+  $('#fSave').addEventListener('click', async ()=>{
+    const type=$('#fType').value;
+    const stem=$('#fStem').value.trim();
+    const chapter=+$('#fCh').value;
+    const kp=$('#fKp').value;
+    const difficulty=+$('#fDiff').value;
+    const analysis=$('#fAnalysis').value.trim();
+    if(!stem){ toast('题干不能为空','error'); return; }
+    if(!kp){ toast('请选择知识点','error'); return; }
+    let options=null, answer='';
     if(type==='choice'){
-      options=$('#fOpts').value.split('\n').map(s=>s.replace(/^[A-Da-d][.．、]\s*/,'').trim()).filter(Boolean);
-      if(options.length<2){toast('选择题至少需要 2 个选项','error');return;}
+      const count=Math.max(2,Math.min(4,parseInt($('#fOptCount').value,10)||4));
+      options='ABCD'.slice(0,count).split('').map(L=>{
+        const el=$('#fOpt'+L);
+        return el?el.value.trim():'';
+      });
+      if(options.length<2){ toast('选择题至少需要 2 个选项','error'); return; }
+      if(options.some(o=>!o)){ toast('选择题选项不能为空','error'); return; }
+      answer=String($('#fAnsChoice').value||'').toUpperCase();
+      if(!/^[A-D]$/.test(answer) || 'ABCD'.indexOf(answer)>=options.length){ toast('请选择有效的正确答案','error'); return; }
+    } else {
+      answer=$('#fAnsText').value.trim();
+      if(!answer){ toast('参考答案不能为空','error'); return; }
     }
-    const obj={chapter:+$('#fCh').value,type,kp:$('#fKp').value,difficulty:+$('#fDiff').value,stem,answer:ans,analysis:$('#fAnalysis').value.trim()||'暂无解析'};
-    if(options)obj.options=options;
+    if(!analysis || analysis==='暂无解析'){ toast('请填写详细解析（不能只填“暂无解析”）','error'); return; }
+    let fullScore=4, rubric='';
+    if(type==='solve'){
+      const rawFs=$('#fFullScore').value.trim();
+      fullScore=rawFs===''?NaN:Number(rawFs);
+      if(!Number.isFinite(fullScore) || fullScore<=0){ toast('解答题满分必须是正数','error'); return; }
+      rubric=$('#fRubric').value.trim();
+    }
     const d=STORE.data;
-    if(isEdit){ const idx=d.questions.findIndex(x=>x.id===qid); d.questions[idx]={...q,...obj}; }
-    else { obj.id='u'+now(); d.questions.push(obj); }
+    const base=isEdit?{...q}:{id:qm.createId(new Set(d.questions.map(x=>String(x.id))),'u')};
+    const candidate={
+      ...base,
+      chapter, type, kp, difficulty, stem,
+      options:type==='choice'?options:null,
+      answer,
+      analysis,
+      fullScore,
+      rubric,
+      source:isEdit?(q.source||qm.inferSource(q,builtinSet)):'custom'
+    };
+    const check=qm.validateQuestion(candidate,{checkKpChapter:true, requireAnalysis:true, requireFullScore:type==='solve'});
+    if(!check.ok){ toast(check.error,'error'); return; }
+    const finalQ=qm.normalizeQuestion(candidate,{builtinQuestions:QUESTION_BANK});
+    if(isEdit){
+      const idx=d.questions.findIndex(x=>String(x.id)===String(qid));
+      if(idx<0){ toast('未找到原题目，保存失败','error'); return; }
+      finalQ.id=q.id; // 编辑保留原 ID，不产生新题或重复记录
+      if(q.no!==undefined) finalQ.no=q.no;
+      d.questions[idx]=finalQ;
+    } else {
+      d.questions.push(finalQ);
+    }
     closeModal(); renderBank(); updateBadges();
     try{
       await STORE.saveBank();
@@ -1431,35 +1559,70 @@ function openQuestionForm(qid){
   });
 }
 function exportBank(){
-  const blob=new Blob([JSON.stringify(STORE.data.questions,null,2)],{type:'application/json'});
+  const list=window.QuestionModel
+    ? QuestionModel.normalizeQuestions(STORE.data.questions,{builtinQuestions:QUESTION_BANK})
+    : STORE.data.questions;
+  const blob=new Blob([JSON.stringify(list,null,2)],{type:'application/json'});
   const a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download='高数题库_'+new Date().toISOString().slice(0,10)+'.json'; a.click();
+  setTimeout(()=>{ try{ URL.revokeObjectURL(a.href); }catch(e){} },1000);
   toast('题库已导出','success');
 }
 function importBank(){
-  modal('导入题目','<p style="margin-bottom:10px;color:var(--muted)">粘贴 JSON 格式的题目数组（与导出格式相同）</p><textarea id="impText" style="min-height:180px" placeholder=\'[{"chapter":1,"type":"choice","stem":"...","options":["...","..."],"answer":"A","kp":"k1","difficulty":2}]\'></textarea>',
-    '<button class="btn btn-outline" data-close>取消</button><button class="btn btn-primary" id="impGo">导入</button>');
+  modal('导入题目','<p style="margin-bottom:10px;color:var(--muted)">粘贴 JSON 格式的题目数组（与导出格式相同）。导入会校验字段、跳过非法或重复题，不覆盖内置题库；旧题缺少满分、评分要点、来源时会补默认值。</p><textarea id="impText" style="min-height:180px" placeholder=\'[{"chapter":1,"type":"choice","stem":"...","options":["...","..."],"answer":"A","kp":"k1","difficulty":2,"analysis":"...","source":"custom"}]\'></textarea>',
+    '<button class="btn btn-outline" data-close>取消</button><button class="btn btn-primary" id="impGo">导入</button>', true);
   $('#impGo').addEventListener('click', async ()=>{
-    let added=0, skipped=0;
+    const qm=window.QuestionModel;
+    const builtinIds=new Set(QUESTION_BANK.map(q=>String(q.id)));
+    let added=0, skippedDuplicate=0, skippedInvalid=0;
     try{
       const arr=JSON.parse($('#impText').value);
       if(!Array.isArray(arr))throw new Error('不是数组');
-      const norm = s => String(s || '').replace(/\s+/g, '').trim();
-      const keyOf = q => JSON.stringify([norm(q.stem), (Array.isArray(q.options) ? q.options : []).map(norm), norm(q.answer)]);
-      const seen = new Set(STORE.data.questions.map(keyOf));
-      arr.forEach(q=>{
-        if(!q.stem||!q.answer)return;
-        const key = keyOf(q);
-        if (seen.has(key)) { skipped++; return; }
+      const d=STORE.data;
+      const existingIds=new Set(d.questions.map(q=>String(q.id)));
+      const seen=new Set(d.questions.map(q=>qm.contentKey(q)));
+      arr.forEach(raw=>{
+        if(!qm.isPlainObject(raw)){ skippedInvalid++; return; }
+        if(raw.chapter!==undefined&&raw.chapter!==null&&raw.chapter!==''){
+          const ch=Number(raw.chapter);
+          if(!Number.isInteger(ch)||ch<1||ch>6){ skippedInvalid++; return; }
+        }
+        if(raw.type!==undefined&&raw.type!==null&&raw.type!==''&&!qm.TYPES.includes(raw.type)){ skippedInvalid++; return; }
+        if(raw.difficulty!==undefined&&raw.difficulty!==null&&raw.difficulty!==''&&![1,2,3].includes(Number(raw.difficulty))){ skippedInvalid++; return; }
+        if(raw.type==='solve'&&raw.fullScore!==undefined&&raw.fullScore!==null&&raw.fullScore!==''){ const fs=Number(raw.fullScore); if(!Number.isFinite(fs)||fs<=0){ skippedInvalid++; return; } }
+        const input=Object.assign({},raw);
+        if((input.chapter===undefined||input.chapter===null||input.chapter==='')&&input.kp){
+          const kp=KNOWLEDGE_POINTS.find(k=>k.id===input.kp);
+          if(kp) input.chapter=kp.chapter;
+        }
+        let norm=qm.normalizeQuestion(input,{builtinQuestions:QUESTION_BANK});
+        if(!norm){ skippedInvalid++; return; }
+        const check=qm.validateQuestion(norm,{checkKpChapter:true, requireAnalysis:false});
+        if(!check.ok){ skippedInvalid++; return; }
+        const key=qm.contentKey(norm);
+        if(seen.has(key)){ skippedDuplicate++; return; }
         seen.add(key);
-        STORE.data.questions.push({id:'i'+now()+Math.random().toString(36).slice(2,6),chapter:q.chapter||1,type:q.type||'choice',kp:q.kp||'k1',difficulty:q.difficulty||2,stem:q.stem,options:Array.isArray(q.options)?q.options:null,answer:String(q.answer),analysis:q.analysis||'暂无解析'});
+        let id=raw.id!==undefined&&raw.id!==null?String(raw.id).trim():'';
+        if(!id||existingIds.has(id)||builtinIds.has(id)){
+          id=qm.createId(existingIds,'i');
+        }
+        norm.id=id;
+        existingIds.add(id);
+        d.questions.push(norm);
         added++;
       });
     }catch(e){ toast('导入失败：格式错误','error'); return; }
     closeModal(); renderBank(); updateBadges();
+    if(!added){
+      toast('未导入题目'+(skippedDuplicate||skippedInvalid?'：跳过重复 '+skippedDuplicate+' 道、非法 '+skippedInvalid+' 道':''),'error');
+      return;
+    }
     try{
       await STORE.saveBank();
       updateSaveStatus();
-      toast('成功导入 '+added+' 道题'+(skipped?'，跳过 '+skipped+' 道重复题':''),'success');
+      const extra=[];
+      if(skippedDuplicate) extra.push('重复 '+skippedDuplicate+' 道');
+      if(skippedInvalid) extra.push('非法 '+skippedInvalid+' 道');
+      toast('成功导入 '+added+' 道题'+(extra.length?'，跳过 '+extra.join('、'):''),'success');
     }catch(err){ handleSaveError(err,'题库保存失败'); }
   });
 }
@@ -1562,9 +1725,15 @@ function renderAI(){
       for(let i=0;i<cnt;i++){
         const t = tpl || AI_TEMPLATES[Math.floor(Math.random()*AI_TEMPLATES.length)];
         const q=t.make();
-        q.id='ai'+now()+i; q.difficulty=q.difficulty||2;
+        q.id='ai'+now()+i; q.difficulty=q.difficulty||2; q.source='ai';
         gen.push(q);
       }
+    }
+    if(window.QuestionModel){
+      gen=gen.map((q,i)=>{
+        const id=q&&q.id?q.id:('ai'+now()+i);
+        return QuestionModel.normalizeQuestion(Object.assign({},q,{id,source:'ai'}),{builtinQuestions:QUESTION_BANK});
+      }).filter(Boolean);
     }
     STORE.data.aiGenerated=gen;
     try{
@@ -1618,11 +1787,16 @@ async function generateViaAPI(tpl, cnt){
       stem:String(q.stem),
       options,
       answer:String(q.answer).trim(),
-      analysis:String(q.analysis||'暂无解析')
+      analysis:String(q.analysis||'暂无解析'),
+      fullScore: type==='solve' ? 10 : 4,
+      rubric: '',
+      source:'ai'
     };
   });
   if(!list.length) throw new Error('未生成有效题目');
-  return list;
+  return window.QuestionModel
+    ? list.map(q=>QuestionModel.normalizeQuestion(q,{builtinQuestions:QUESTION_BANK})).filter(Boolean)
+    : list;
 }
 function drawAIResult(gen){
   $('#aiResult').innerHTML = `<div class="card" style="margin-top:20px">
@@ -1641,7 +1815,14 @@ function drawAIResult(gen){
   $('#aiPractice').addEventListener('click',()=>startQuiz(gen,'ai','AI 智能出题练习'));
   $('#aiSaveBank').addEventListener('click', async ()=>{
     const d=STORE.data;
-    gen.forEach((g,i)=>d.questions.push({...g,id:'aiq'+now()+i}));
+    const qm=window.QuestionModel;
+    const used=new Set(d.questions.map(q=>String(q.id)));
+    gen.forEach(g=>{
+      const id=qm?qm.createId(used,'ai'):('aiq'+now()+Math.random().toString(36).slice(2,6));
+      used.add(id);
+      const q=qm?qm.normalizeQuestion({...g,id,source:'ai'},{builtinQuestions:QUESTION_BANK}):{...g,id,source:'ai'};
+      if(q) d.questions.push(q);
+    });
     updateBadges();
     try{
       await STORE.saveBank();
@@ -1899,7 +2080,7 @@ function renderSettings(){
         delete STORE.data.settings.ocr;
         exam = null;
         closeModal(); applyTheme(); updateBadges(); renderSettings();
-        toast('学习数据已导入','success');
+        toast('学习数据已导入'+(res.skippedCustom?'（跳过 '+res.skippedCustom+' 道无效或重复的自建题）':''),'success');
       }catch(err){
         toast('导入失败：'+((err && err.message) || '格式错误'),'error');
         if(btn) btn.disabled = false;
