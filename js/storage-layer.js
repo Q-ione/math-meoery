@@ -61,7 +61,7 @@
     const base = isPlainObject(defaults) ? defaults : {};
     const src = isPlainObject(settings) ? settings : {};
     const out = Object.assign({}, clone(base), clone(src));
-    out.ocr = Object.assign({}, isPlainObject(base.ocr) ? clone(base.ocr) : {}, isPlainObject(src.ocr) ? clone(src.ocr) : {});
+    delete out.ocr; // OCR 已下线：设置中不保留 OCR 配置与 Key
     return out;
   }
   function normalizeMain(data, defaults) {
@@ -549,6 +549,48 @@
       const parsed = parseJSON(raw, null);
       return mergeSettings(parsed, defaults.settings);
     }
+    function scrubSettingsField(obj) {
+      if (!isPlainObject(obj)) return false;
+      let changed = false;
+      if (isPlainObject(obj.settings) && Object.prototype.hasOwnProperty.call(obj.settings, 'ocr')) {
+        delete obj.settings.ocr;
+        changed = true;
+      }
+      if (Object.prototype.hasOwnProperty.call(obj, 'ocr')) {
+        delete obj.ocr;
+        changed = true;
+      }
+      return changed;
+    }
+    // 清理 localStorage 中历史保存的 OCR 配置与 Key（当前设置、旧版备份、迁移备份），不影响其他设置与学习数据
+    function scrubStoredOcr() {
+      [settingsKey, legacyKey, backupKey, corruptKey].forEach(k => {
+        try {
+          const raw = storage.getItem(k);
+          if (!raw) return;
+          const parsed = parseJSON(raw, null);
+          if (!isPlainObject(parsed)) return;
+          let changed = false;
+          if (k === settingsKey) {
+            if (Object.prototype.hasOwnProperty.call(parsed, 'ocr')) {
+              delete parsed.ocr;
+              changed = true;
+            }
+          } else {
+            if (scrubSettingsField(parsed)) changed = true;
+            if (parsed.data && scrubSettingsField(parsed.data)) changed = true;
+            if (typeof parsed.raw === 'string') {
+              const inner = parseJSON(parsed.raw, null);
+              if (isPlainObject(inner) && scrubSettingsField(inner)) {
+                parsed.raw = JSON.stringify(inner);
+                changed = true;
+              }
+            }
+          }
+          if (changed) storage.setItem(k, JSON.stringify(parsed));
+        } catch (e) { /* 单个键清理失败不影响启动 */ }
+      });
+    }
     function writeSettingsAndVerify(settings) {
       const merged = mergeSettings(settings, defaults.settings);
       storage.setItem(settingsKey, JSON.stringify(merged));
@@ -710,6 +752,7 @@
       getPendingCount() { return pending.length; },
 
       async init() {
+        scrubStoredOcr();
         const meta = parseJSON(storage.getItem(metaKey), null);
         const metaObj = isPlainObject(meta) ? meta : {};
         const needFallback = opts.forceBackend === 'localstorage' ||

@@ -38,7 +38,6 @@
   let resizeObserver = null, saveTimer = null, toastTimer = null, rafId = null;
   let activePointerId = null, currentStroke = null;
   let penDetected = false, penWriting = false, lastPenTime = 0;
-  let ocrBusy = false, ocrBtn = null;
   const cleanups = [];
 
   /* ---------- 事件注册与统一清理 ---------- */
@@ -217,9 +216,6 @@
     btns.clear = mkBtn('清空', '清空画布（可撤销）', '', clearCanvas);
     btns.export = mkBtn('导出', '导出为 PNG 图片', '', exportPNG);
     [btns.undo, btns.redo, btns.clear, btns.export].forEach(b => toolsEl.appendChild(b));
-    // 草稿纸工具栏：「识别公式」按钮（手写公式 → OCR → 填入当前填空输入框，可编辑后再提交）
-    ocrBtn = mkBtn('∑ 识别公式', '识别草稿纸上的手写公式并填入当前填空输入框', 'sp-ocr', recognizeFormula);
-    toolsEl.appendChild(ocrBtn);
 
     function updateTools() {
       btns.pen.classList.toggle('active', state.tool === 'pen');
@@ -284,48 +280,43 @@
     const p = (typeof pressure === 'number' && pressure > 0 && pressure <= 1) ? pressure : 0.5;
     return st.size * (0.35 + 1.3 * p);
   }
-  function setupCtx(st, c) {
-    const g = c || ctx;
-    g.lineCap = 'round';
-    g.lineJoin = 'round';
-    g.globalCompositeOperation = st.tool === 'eraser' ? 'destination-out' : 'source-over';
-    g.strokeStyle = st.tool === 'eraser' ? '#000' : st.color;
-    g.fillStyle = g.strokeStyle;
+  function setupCtx(st) {
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.globalCompositeOperation = st.tool === 'eraser' ? 'destination-out' : 'source-over';
+    ctx.strokeStyle = st.tool === 'eraser' ? '#000' : st.color;
+    ctx.fillStyle = ctx.strokeStyle;
   }
   // 画第 i 段（pts[i-2] 与 pts[i-1] 的中点 -> 控制点 pts[i-1] -> pts[i-1] 与 pts[i] 的中点）
-  // c 为可选目标画布上下文（OCR 导出时绘制到离屏画布）
-  function drawSegment(st, i, sx, sy, c) {
-    const g = c || ctx;
+  function drawSegment(st, i, sx, sy) {
     const pts = st.points, p0 = pts[i - 1], p1 = pts[i];
     const m0 = i >= 2 ? mid(pts[i - 2], p0) : p0;
     const m1 = mid(p0, p1);
-    g.beginPath();
-    g.moveTo(m0.x * sx, m0.y * sy);
-    g.quadraticCurveTo(p0.x * sx, p0.y * sy, m1.x * sx, m1.y * sy);
-    g.lineWidth = strokeWidth(st, p0.p) * (sx + sy) / 2;
-    g.stroke();
+    ctx.beginPath();
+    ctx.moveTo(m0.x * sx, m0.y * sy);
+    ctx.quadraticCurveTo(p0.x * sx, p0.y * sy, m1.x * sx, m1.y * sy);
+    ctx.lineWidth = strokeWidth(st, p0.p) * (sx + sy) / 2;
+    ctx.stroke();
   }
-  function drawDot(st, pt, sx, sy, c) {
-    const g = c || ctx;
-    g.beginPath();
-    g.arc(pt.x * sx, pt.y * sy, strokeWidth(st, pt.p) * (sx + sy) / 4, 0, Math.PI * 2);
-    g.fill();
+  function drawDot(st, pt, sx, sy) {
+    ctx.beginPath();
+    ctx.arc(pt.x * sx, pt.y * sy, strokeWidth(st, pt.p) * (sx + sy) / 4, 0, Math.PI * 2);
+    ctx.fill();
   }
-  function drawStroke(st, w, h, c) {
-    const g = c || ctx;
+  function drawStroke(st, w, h) {
     const pts = st.points;
     if (!pts.length) return;
     const sx = w / (st.baseW || w), sy = h / (st.baseH || h); // 尺寸变化时等比缩放笔迹
-    setupCtx(st, g);
-    if (pts.length === 1) { drawDot(st, pts[0], sx, sy, g); return; }
-    for (let i = 1; i < pts.length; i++) drawSegment(st, i, sx, sy, g);
+    setupCtx(st);
+    if (pts.length === 1) { drawDot(st, pts[0], sx, sy); return; }
+    for (let i = 1; i < pts.length; i++) drawSegment(st, i, sx, sy);
     // 收尾：最后中点到最后一点
     const last = pts[pts.length - 1], m = mid(pts[pts.length - 2], last);
-    g.beginPath();
-    g.moveTo(m.x * sx, m.y * sy);
-    g.lineTo(last.x * sx, last.y * sy);
-    g.lineWidth = strokeWidth(st, last.p) * (sx + sy) / 2;
-    g.stroke();
+    ctx.beginPath();
+    ctx.moveTo(m.x * sx, m.y * sy);
+    ctx.lineTo(last.x * sx, last.y * sy);
+    ctx.lineWidth = strokeWidth(st, last.p) * (sx + sy) / 2;
+    ctx.stroke();
   }
   function redraw() {
     const w = canvas.clientWidth, h = canvas.clientHeight;
@@ -518,101 +509,6 @@
     toastEl.classList.add('show');
     if (toastTimer) clearTimeout(toastTimer);
     toastTimer = setTimeout(() => { toastTimer = null; toastEl.classList.remove('show'); }, duration || 1800);
-  }
-
-  /* ---------- 公式 OCR：裁剪笔迹包围盒 → 白底黑字 → 调用适配器 → 填入输入框 ---------- */
-  // 将当前画布渲染为白底黑字并裁剪到非空笔迹包围盒，返回 { blob, width, height } 或 null（无笔迹）
-  function buildOcrImage() {
-    const hasInk = state.strokes.some(st => st.tool !== 'eraser' && st.points && st.points.length);
-    if (!hasInk) return null;
-    const cw = canvas.clientWidth, ch = canvas.clientHeight;
-    if (!cw || !ch) return null;
-    const w = canvas.width, h = canvas.height;
-    if (!w || !h) return null;
-    const off = document.createElement('canvas');
-    off.width = w; off.height = h;
-    const octx = off.getContext('2d');
-    octx.fillStyle = '#ffffff';
-    octx.fillRect(0, 0, w, h);
-    octx.setTransform(w / cw, 0, 0, h / ch, 0, 0); // 对齐主画布的 DPR 缩放
-    // 所有笔迹统一用黑色重绘（橡皮擦用白色覆盖），提高 OCR 识别率
-    state.strokes.forEach(st => {
-      if (!st.points || !st.points.length) return;
-      const clone = Object.assign({}, st, {
-        tool: 'pen',
-        color: st.tool === 'eraser' ? '#ffffff' : '#000000',
-        size: st.tool === 'eraser' ? ERASER_SIZE : st.size
-      });
-      drawStroke(clone, cw, ch, octx);
-    });
-    // 二值化 + 计算笔迹包围盒
-    const img = octx.getImageData(0, 0, w, h), d = img.data;
-    let minX = w, minY = h, maxX = -1, maxY = -1;
-    for (let y = 0; y < h; y++) {
-      for (let x = 0; x < w; x++) {
-        const i = (y * w + x) * 4;
-        const lum = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
-        if (lum < 200) {
-          d[i] = 0; d[i + 1] = 0; d[i + 2] = 0; d[i + 3] = 255;
-          if (x < minX) minX = x; if (x > maxX) maxX = x;
-          if (y < minY) minY = y; if (y > maxY) maxY = y;
-        } else {
-          d[i] = 255; d[i + 1] = 255; d[i + 2] = 255; d[i + 3] = 255;
-        }
-      }
-    }
-    if (maxX < 0 || maxY < 0) return null;
-    octx.setTransform(1, 0, 0, 1, 0, 0);
-    octx.putImageData(img, 0, 0);
-    const pad = Math.max(12, Math.round(Math.min(w, h) * 0.03));
-    const sx = Math.max(0, minX - pad), sy = Math.max(0, minY - pad);
-    const sw = Math.min(w - sx, maxX - minX + 1 + pad * 2);
-    const sh = Math.min(h - sy, maxY - minY + 1 + pad * 2);
-    const out = document.createElement('canvas');
-    out.width = sw; out.height = sh;
-    const octx2 = out.getContext('2d');
-    octx2.fillStyle = '#ffffff';
-    octx2.fillRect(0, 0, sw, sh);
-    octx2.drawImage(off, sx, sy, sw, sh, 0, 0, sw, sh);
-    return new Promise(resolve => {
-      try {
-        out.toBlob(blob => resolve(blob ? { blob, width: sw, height: sh } : null), 'image/png');
-      } catch (e) { resolve(null); }
-    });
-  }
-  function setOcrBusy(busy) {
-    ocrBusy = busy;
-    if (ocrBtn) {
-      ocrBtn.disabled = busy;
-      ocrBtn.textContent = busy ? '识别中…' : '∑ 识别公式';
-    }
-  }
-  async function recognizeFormula() {
-    if (ocrBusy) return;
-    if (!window.FormulaOCR || !window.FormulaOCR.isConfigured()) {
-      showToast('未配置公式识别 API，请在「设置 → 公式识别 OCR」中配置后重试', 3200);
-      if (window.MathInput) window.MathInput.openActive(); // 回退到公式工具栏
-      return;
-    }
-    setOcrBusy(true);
-    showToast('正在识别手写公式…', 4000);
-    try {
-      const img = await buildOcrImage();
-      if (!img) { showToast('未检测到有效笔迹，请先手写公式'); return; }
-      const dataUrl = await window.FormulaOCR.blobToDataUrl(img.blob).catch(() => '');
-      const result = await window.FormulaOCR.recognize(img.blob, { dataUrl });
-      if (window.MathInput && window.MathInput.fill(result.latex, { mode: 'latex' })) {
-        showToast('识别成功，已填入输入框，可继续编辑后提交', 2600);
-      } else {
-        showToast('识别成功，但当前没有可编辑的填空输入框', 2600);
-      }
-    } catch (err) {
-      const msg = err && err.message ? err.message : '请检查接口配置后重试';
-      showToast('识别失败：' + msg, 3200);
-      if (window.MathInput) window.MathInput.openActive(); // 失败时回退到公式工具栏
-    } finally {
-      setOcrBusy(false);
-    }
   }
 
   /* ---------- 初始化 ---------- */

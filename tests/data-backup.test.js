@@ -16,8 +16,7 @@ const BUILTIN = [
 const CUSTOM = { id: 'u1', chapter: 1, kp: 'k1', type: 'fill', difficulty: 2, stem: '自建题1', answer: 'x', analysis: '自建解析' };
 const DEFAULT_SETTINGS = {
   theme: 'light', practiceCount: 10, autoNext: false,
-  apiBaseUrl: 'https://api.openai.com/v1', apiKey: '', apiModel: 'gpt-4o-mini',
-  ocr: { provider: '', baseUrl: '', apiKey: '', timeoutMs: 15000 }
+  apiBaseUrl: 'https://api.openai.com/v1', apiKey: '', apiModel: 'gpt-4o-mini'
 };
 
 function defaultsWith(questions) {
@@ -186,7 +185,7 @@ function setupFull() {
   return { main, hist, draft, scratch, storage, history, scratchpad, adapters };
 }
 
-test('导出：带 schemaVersion，覆盖全部学习数据，排除 API Key/OCR Key 与迁移备份', async () => {
+test('导出：带 schemaVersion，覆盖全部学习数据，排除 API Key 与 OCR 配置/Key 及迁移备份', async () => {
   const { storage, adapters } = setupFull();
   const payload = await DataBackup.createExport(adapters);
 
@@ -204,8 +203,7 @@ test('导出：带 schemaVersion，覆盖全部学习数据，排除 API Key/OCR
   assert.equal(payload.data.settings.theme, 'dark');
   assert.equal(payload.data.settings.practiceCount, 20);
   assert.equal(payload.data.settings.apiKey, undefined);
-  assert.equal(payload.data.settings.ocr.apiKey, '');
-  assert.equal(payload.data.settings.ocr.provider, 'custom');
+  assert.equal(Object.prototype.hasOwnProperty.call(payload.data.settings, 'ocr'), false);
 
   const json = JSON.stringify(payload);
   assert.ok(!json.includes('secret-api-key'));
@@ -223,9 +221,9 @@ test('导出：带 schemaVersion，覆盖全部学习数据，排除 API Key/OCR
 test('验收闭环：导出 → 清空 → 导入后全部学习数据、历史多次作答、错题复习、草稿与草稿纸恢复', async () => {
   const { storage, history, scratchpad, adapters } = setupFull();
   const payload = await DataBackup.createExport(adapters);
-  // 模拟恶意/异常备份中夹带 Key：导入必须保留当前 Key，不采用备份中的 Key
+  // 模拟恶意/异常旧备份中夹带 API Key 与 OCR 配置：导入必须保留当前 Key，不采用备份中的 Key 且不恢复 OCR
   payload.data.settings.apiKey = 'evil-api-key';
-  payload.data.settings.ocr.apiKey = 'evil-ocr-key';
+  payload.data.settings.ocr = { provider: 'mathpix', baseUrl: 'https://api.mathpix.com', apiKey: 'evil-ocr-key', timeoutMs: 12000 };
 
   const cleared = await DataBackup.clearLearningData(adapters);
   assert.deepEqual(cleared.mainData.records, []);
@@ -234,9 +232,11 @@ test('验收闭环：导出 → 清空 → 导入后全部学习数据、历史�
   assert.deepEqual(cleared.mainData.recite, {});
   assert.deepEqual(cleared.mainData.examHistory, []);
   assert.deepEqual(cleared.mainData.aiGenerated, []);
-  // 清空保留题库（含自建题）与设置
+  // 清空保留题库（含自建题）与设置，同时清除旧 OCR 配置
   assert.deepEqual(cleared.mainData.questions, mainFull().questions);
-  assert.deepEqual(cleared.mainData.settings, mainFull().settings);
+  assert.equal(cleared.mainData.settings.theme, 'dark');
+  assert.equal(cleared.mainData.settings.apiKey, 'secret-api-key');
+  assert.equal(Object.prototype.hasOwnProperty.call(cleared.mainData.settings, 'ocr'), false);
   assert.equal(storage.getItem(KEYS.DRAFT), null);
   assert.equal(storage.getItem(KEYS.SCRATCHPAD), null);
   assert.equal(storage.getItem(KEYS.HISTORY_FALLBACK), null);
@@ -259,8 +259,8 @@ test('验收闭环：导出 → 清空 → 导入后全部学习数据、历史�
   assert.equal(res.mainData.settings.theme, 'dark');
   assert.equal(res.mainData.settings.practiceCount, 20);
   assert.equal(res.mainData.settings.apiKey, 'secret-api-key');
-  assert.equal(res.mainData.settings.ocr.apiKey, 'secret-ocr-key');
-  assert.equal(res.mainData.settings.ocr.provider, 'custom');
+  assert.equal(Object.prototype.hasOwnProperty.call(res.mainData.settings, 'ocr'), false);
+  assert.ok(!JSON.stringify(res.mainData.settings).includes('evil-ocr-key'));
 
   assert.deepEqual(history.snapshot(), historyFull());
   assert.equal(history.snapshot().attempts.length, 3);
@@ -310,7 +310,7 @@ test('恢复全部默认：清空所有数据并重置题库/设置，重新打�
   assert.equal(rawMain.records.length, 0);
   assert.equal(rawMain.questions.length, 2);
   assert.equal(rawMain.settings.apiKey, '');
-  assert.equal(rawMain.settings.ocr.apiKey, '');
+  assert.equal(Object.prototype.hasOwnProperty.call(rawMain.settings, 'ocr'), false);
   assert.equal(rawMain.settings.theme, 'light');
 
   const loaded = BankMigrate.load({
@@ -429,7 +429,7 @@ test('兼容旧导出格式：恢复主数据，保留当前 Key，历史/草稿
       aiGenerated: [],
       settings: {
         theme: 'light', practiceCount: 30,
-        ocr: { provider: 'mathpix', baseUrl: 'https://api.mathpix.com', apiKey: '', timeoutMs: 12000 }
+        ocr: { provider: 'mathpix', baseUrl: 'https://api.mathpix.com', apiKey: 'evil-legacy-ocr-key', timeoutMs: 12000 }
       }
     }
   };
@@ -451,8 +451,8 @@ test('兼容旧导出格式：恢复主数据，保留当前 Key，历史/草稿
   assert.equal(res.mainData.settings.theme, 'light');
   assert.equal(res.mainData.settings.practiceCount, 30);
   assert.equal(res.mainData.settings.apiKey, 'secret-api-key');
-  assert.equal(res.mainData.settings.ocr.provider, 'mathpix');
-  assert.equal(res.mainData.settings.ocr.apiKey, 'secret-ocr-key');
+  assert.equal(Object.prototype.hasOwnProperty.call(res.mainData.settings, 'ocr'), false);
+  assert.ok(!JSON.stringify(res.mainData.settings).includes('evil-legacy-ocr-key'));
 
   assert.deepEqual(history.snapshot(), beforeHistory);
   assert.equal(storage.getItem(KEYS.DRAFT), beforeDraft);

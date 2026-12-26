@@ -1,9 +1,9 @@
 /* ============================================================
  * 数学公式输入工具栏（原生 JS，零依赖）
  * - 挂载到任意 <input class="fill-input">，在原输入框旁增加「∑ 公式」按钮
- * - 展开可折叠公式键盘：分数、根号、π、sin/cos/tan、反三角、x²、括号、y= 等
+ * - 展开可折叠公式键盘：数字、拉丁字母、希腊字母、四则运算、分式、根号、上下标、
+ *   积分（含上下限）、极限、π 与常用数学符号
  * - 支持「纯文本 / LaTeX」模式切换，实时预览复用 math-render.js（无需 KaTeX/MathJax）
- * - 提供 MathInput.fill() 供草稿纸 OCR 结果回填当前输入框（结果可继续编辑，不自动提交）
  * ============================================================ */
 (function (root) {
   'use strict';
@@ -15,7 +15,7 @@
   const escHtml = s => (root.MathText ? root.MathText.escHtml(s) : String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])));
 
   /* 按键定义：plain/latex 各自文本与插入后的光标位置 */
-  const KEYS = [
+  const BASE_KEYS = [
     { id: 'frac', label: '分数', title: '插入分数', plain: '()/()', pCaret: 1, latex: '\\frac{}{}', lCaret: 6 },
     { id: 'sqrt', label: '√', title: '插入根号', plain: '√()', pCaret: 2, latex: '\\sqrt{}', lCaret: 6 },
     { id: 'pi', label: 'π', title: '插入圆周率 π', plain: 'π', pCaret: 1, latex: '\\pi ', lCaret: 4 },
@@ -26,6 +26,10 @@
     { id: 'arccos', label: 'arccos', title: '插入 arccos()', plain: 'arccos()', pCaret: 7, latex: '\\arccos()', lCaret: 8 },
     { id: 'arctan', label: 'arctan', title: '插入 arctan()', plain: 'arctan()', pCaret: 7, latex: '\\arctan()', lCaret: 8 },
     { id: 'sq', label: 'x²', title: '插入平方 x²', plain: 'x²', pCaret: 2, latex: 'x^{2}', lCaret: 5 },
+    { id: 'cube', label: 'x³', title: '插入立方 x³', plain: 'x³', pCaret: 2, latex: 'x^{3}', lCaret: 5 },
+    { id: 'supN', label: 'xⁿ', title: '插入 n 次方 xⁿ', plain: 'xⁿ', pCaret: 2, latex: 'x^{n}', lCaret: 5 },
+    { id: 'sub1', label: 'x₁', title: '插入下标 x₁', plain: 'x₁', pCaret: 2, latex: 'x_{1}', lCaret: 5 },
+    { id: 'sub2', label: 'x₂', title: '插入下标 x₂', plain: 'x₂', pCaret: 2, latex: 'x_{2}', lCaret: 5 },
     { id: 'paren', label: '()', title: '插入括号', plain: '()', pCaret: 1, latex: '\\left(\\right)', lCaret: 6 },
     { id: 'y=', label: 'y=', title: '插入 y=', plain: 'y=', pCaret: 2, latex: 'y=', lCaret: 2 },
     { id: 'ln', label: 'ln', title: '插入 ln()', plain: 'ln()', pCaret: 3, latex: '\\ln()', lCaret: 4 },
@@ -34,8 +38,38 @@
     { id: 'ge', label: '≥', title: '插入 ≥', plain: '≥', pCaret: 1, latex: '\\ge ', lCaret: 4 },
     { id: 'ne', label: '≠', title: '插入 ≠', plain: '≠', pCaret: 1, latex: '\\ne ', lCaret: 4 },
     { id: 'inf', label: '∞', title: '插入无穷 ∞', plain: '∞', pCaret: 1, latex: '\\infty ', lCaret: 7 },
-    { id: 'int', label: '∫', title: '插入积分号', plain: '∫', pCaret: 1, latex: '\\int ', lCaret: 5 }
+    { id: 'int', label: '∫', title: '插入积分号', plain: '∫', pCaret: 1, latex: '\\int ', lCaret: 5 },
+    { id: 'intLim', label: '∫ₐᵇ', title: '插入带上下限的积分', plain: '∫_{}^{} ', pCaret: 3, latex: '\\int_{}^{} ', lCaret: 6 }
   ];
+  const OP_KEYS = [
+    { id: 'opAdd', label: '+', title: '插入加号', plain: '+', pCaret: 1, latex: '+', lCaret: 1 },
+    { id: 'opSub', label: '−', title: '插入减号', plain: '−', pCaret: 1, latex: '-', lCaret: 1 },
+    { id: 'opMul', label: '×', title: '插入乘号', plain: '×', pCaret: 1, latex: '\\times ', lCaret: 7 },
+    { id: 'opDiv', label: '÷', title: '插入除号', plain: '÷', pCaret: 1, latex: '\\div ', lCaret: 5 },
+    { id: 'opPm', label: '±', title: '插入正负号', plain: '±', pCaret: 1, latex: '\\pm ', lCaret: 4 },
+    { id: 'opDot', label: '·', title: '插入点乘', plain: '·', pCaret: 1, latex: '\\cdot ', lCaret: 6 },
+    { id: 'opEq', label: '=', title: '插入等号', plain: '=', pCaret: 1, latex: '=', lCaret: 1 },
+    { id: 'opLt', label: '<', title: '插入小于号', plain: '<', pCaret: 1, latex: '<', lCaret: 1 },
+    { id: 'opGt', label: '>', title: '插入大于号', plain: '>', pCaret: 1, latex: '>', lCaret: 1 },
+    { id: 'opApprox', label: '≈', title: '插入约等号', plain: '≈', pCaret: 1, latex: '\\approx ', lCaret: 8 },
+    { id: 'opArrow', label: '→', title: '插入箭头', plain: '→', pCaret: 1, latex: '\\to ', lCaret: 4 },
+    { id: 'opSum', label: '∑', title: '插入求和号', plain: '∑', pCaret: 1, latex: '\\sum ', lCaret: 5 },
+    { id: 'opPartial', label: '∂', title: '插入偏导符号', plain: '∂', pCaret: 1, latex: '\\partial ', lCaret: 9 }
+  ];
+  const DIGIT_KEYS = '0123456789'.split('').map(ch => ({
+    id: 'd' + ch, label: ch, title: '插入数字 ' + ch, plain: ch, pCaret: 1, latex: ch, lCaret: 1
+  }));
+  const LETTER_KEYS = 'abcdefghijklmnopqrstuvwxyz'.split('').map(ch => ({
+    id: 'l' + ch, label: ch, title: '插入字母 ' + ch, plain: ch, pCaret: 1, latex: ch, lCaret: 1
+  }));
+  const GREEK_KEYS = [
+    ['alpha', 'α'], ['beta', 'β'], ['gamma', 'γ'], ['delta', 'δ'], ['epsilon', 'ε'], ['theta', 'θ'],
+    ['lambda', 'λ'], ['mu', 'μ'], ['xi', 'ξ'], ['rho', 'ρ'], ['sigma', 'σ'], ['phi', 'φ'], ['omega', 'ω'],
+    ['Delta', 'Δ'], ['Sigma', 'Σ'], ['Omega', 'Ω']
+  ].map(([name, ch]) => ({
+    id: 'g' + name, label: ch, title: '插入希腊字母 ' + ch, plain: ch, pCaret: 1, latex: '\\' + name + ' ', lCaret: name.length + 2
+  }));
+  const KEYS = BASE_KEYS.concat(OP_KEYS, DIGIT_KEYS, LETTER_KEYS, GREEK_KEYS);
 
   function pruneStale() {
     instances.forEach((h, el) => {
@@ -61,7 +95,7 @@
       '</div>' +
       '<div class="mi-keys"></div>' +
       '<div class="mi-preview"><span class="mi-preview-label">预览</span><div class="mi-preview-body"></div></div>' +
-      '<div class="mi-tip">点击按键插入到光标处；可直接在输入框中编辑。草稿纸「识别公式」的结果会填入这里，可继续修改后再提交。</div>';
+      '<div class="mi-tip">点击按键插入到光标处；可直接在输入框中编辑，支持纯文本与 LaTeX 两种写法。</div>';
     const keysEl = panel.querySelector('.mi-keys');
     KEYS.forEach(k => {
       const b = document.createElement('button');
@@ -132,25 +166,6 @@
     if (handle.open) updatePreview(handle);
   }
 
-  /* 以程序方式写入识别结果（不自动提交，用户可继续编辑） */
-  function setValue(handle, value, opts) {
-    const input = handle.input;
-    if (!input || input.disabled || input.readOnly) return false;
-    const val = String(value == null ? '' : value).trim();
-    if (!val) return false;
-    input.value = val;
-    const mode = (opts && opts.mode) || (/\\[a-zA-Z]+|[\^_{}]/.test(val) ? 'latex' : handle.mode);
-    setMode(handle, mode);
-    input.dispatchEvent(new Event('input', { bubbles: true }));
-    updatePreview(handle);
-    setOpen(handle, true);
-    input.classList.remove('mi-flash');
-    void input.offsetWidth; // 重启动画
-    input.classList.add('mi-flash');
-    try { input.focus(); } catch (e) { /* 忽略 */ }
-    return true;
-  }
-
   function attach(input, opts) {
     if (!input) return null;
     pruneStale();
@@ -192,39 +207,11 @@
     return handle;
   }
 
-  /* 把识别/外部结果填入当前（或最近聚焦、否则第一个可用）的填空输入框 */
-  function fill(value, opts) {
-    pruneStale();
-    let handle = active;
-    if (!handle || !document.contains(handle.input) || handle.input.disabled) {
-      const enabled = Array.from(document.querySelectorAll('.fill-input')).find(el => !el.disabled && !el.readOnly);
-      if (!enabled) return false;
-      handle = instances.get(enabled) || attach(enabled);
-    }
-    if (!handle) return false;
-    return setValue(handle, value, opts);
-  }
-
-  /* 打开当前可编辑填空输入框的公式键盘（OCR 未配置/失败时回退到工具栏） */
-  function openActive() {
-    pruneStale();
-    let handle = active;
-    if (!handle || !document.contains(handle.input) || handle.input.disabled) {
-      const enabled = Array.from(document.querySelectorAll('.fill-input')).find(el => !el.disabled && !el.readOnly);
-      if (!enabled) return false;
-      handle = instances.get(enabled) || attach(enabled);
-    }
-    if (!handle) return false;
-    setOpen(handle, true);
-    try { handle.input.focus(); } catch (e) { /* 忽略 */ }
-    return true;
-  }
-
   function detachAll() {
     instances.forEach(h => { if (h.wrap && h.wrap.parentNode) h.wrap.parentNode.replaceChild(h.input, h.wrap); });
     instances.clear();
     active = null;
   }
 
-  root.MathInput = { attach, fill, openActive, detachAll, KEYS: KEYS.map(k => k.id) };
+  root.MathInput = { attach, detachAll, KEYS: KEYS.map(k => k.id) };
 })(typeof window !== 'undefined' ? window : globalThis);

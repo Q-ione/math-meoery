@@ -10,13 +10,7 @@ const SETTINGS_DEFAULTS = {
   autoNext: false,                            // 答对后自动下一题
   apiBaseUrl: 'https://api.openai.com/v1',    // AI 接口地址（OpenAI 兼容）
   apiKey: '',                                 // AI 接口密钥（仅保存在本地）
-  apiModel: 'gpt-4o-mini',                    // AI 接口模型
-  ocr: {                                      // 草稿纸公式识别 OCR 配置（不硬编码 Key）
-    provider: '',                             // simpletex | mathpix | custom
-    baseUrl: '',
-    apiKey: '',
-    timeoutMs: 15000
-  }
+  apiModel: 'gpt-4o-mini'                     // AI 接口模型
 };
 const STORE = {
   key: 'zsbk_math_v1',
@@ -30,7 +24,7 @@ const STORE = {
       recite: {},         // 背诵标记 {kpId: 'known'|'unknown'}
       examHistory: [],    // 组卷成绩
       aiGenerated: [],    // AI生成题缓存
-      settings: Object.assign({}, SETTINGS_DEFAULTS, { ocr: Object.assign({}, SETTINGS_DEFAULTS.ocr) })
+      settings: Object.assign({}, SETTINGS_DEFAULTS)
     };
   },
   bankVerKey: 'zsbk_math_bank_ver',
@@ -63,7 +57,7 @@ const STORE = {
     const d = this.defaults();
     for (const k in d) if (this.data[k] === undefined) this.data[k] = d[k];
     this.data.settings = Object.assign({}, SETTINGS_DEFAULTS, this.data.settings || {});
-    this.data.settings.ocr = Object.assign({}, SETTINGS_DEFAULTS.ocr, this.data.settings.ocr || {});
+    delete this.data.settings.ocr;
     // 题干措辞补丁：仅同步个别重名题的题干，不动题号与个人做题记录
     const savedStemVer = parseInt(localStorage.getItem(this.stemPatchKey) || '0', 10);
     if (savedStemVer < 1) {
@@ -84,7 +78,7 @@ const STORE = {
     if (!this._storage) return this.data;
     this.data = await this._storage.loadMainData();
     this.data.settings = Object.assign({}, SETTINGS_DEFAULTS, this.data.settings || {});
-    this.data.settings.ocr = Object.assign({}, SETTINGS_DEFAULTS.ocr, this.data.settings.ocr || {});
+    delete this.data.settings.ocr;
     return this.data;
   },
   async saveSettings(){
@@ -1731,30 +1725,8 @@ function renderSettings(){
   </div>
 
   <div class="card" style="max-width:820px">
-    <h3 class="section-title"><span class="bar"></span>公式识别 OCR <span class="tag ch" style="margin-left:6px">${(st.ocr && st.ocr.provider && st.ocr.apiKey)?'已配置':'未配置'}</span></h3>
-    <p class="set-hint">用于草稿纸「∑ 识别公式」：将手写笔迹裁剪为白底黑字图片后调用所选 OCR 接口，识别结果会填入当前填空输入框，可继续编辑后再提交。配置保存在浏览器本地，不会上传到本网站；Key 也可通过环境变量方式注入（window.__OCR_CONFIG__ = { provider, baseUrl, apiKey }）。</p>
-    <div class="form-grid">
-      <div class="field"><label>识别服务商</label><select id="setOcrProvider">
-        <option value="" ${!st.ocr.provider?'selected':''}>未启用</option>
-        <option value="simpletex" ${st.ocr.provider==='simpletex'?'selected':''}>SimpleTex（token 请求头）</option>
-        <option value="mathpix" ${st.ocr.provider==='mathpix'?'selected':''}>Mathpix（Key 填 app_id:app_key）</option>
-        <option value="custom" ${st.ocr.provider==='custom'?'selected':''}>自定义接口（FormData: file）</option>
-      </select></div>
-      <div class="field"><label>API 地址（Base URL）</label><input type="text" id="setOcrBase" placeholder="留空使用默认地址，如 https://server.simpletex.cn" value="${esc((st.ocr && st.ocr.baseUrl)||'')}"></div>
-    </div>
-    <div class="form-grid">
-      <div class="field"><label>API Key</label><input type="password" id="setOcrKey" placeholder="仅保存在本机浏览器" value="${esc((st.ocr && st.ocr.apiKey)||'')}" autocomplete="off"></div>
-      <div class="field"><label>超时时间（毫秒）</label><input type="number" id="setOcrTimeout" min="2000" max="60000" step="1000" value="${(st.ocr && st.ocr.timeoutMs)||15000}"></div>
-    </div>
-    <div class="btn-row">
-      <button class="btn btn-primary" id="setOcrSave">保存 OCR 配置</button>
-      <button class="btn btn-danger" id="setOcrClear">清除 OCR 配置</button>
-    </div>
-  </div>
-
-  <div class="card" style="max-width:820px">
     <h3 class="section-title"><span class="bar"></span>数据管理</h3>
-    <p class="set-hint">当前本地数据：做题 ${s.attempts} 题次 · 错题 ${s.wrongCount} 道 · 成绩摘要 ${(STORE.data.examHistory||[]).length} 份 · 题库 ${s.total} 题。存储方式：${STORE._backend === 'indexeddb' ? 'IndexedDB 分区存储（题库、记录、AI 缓存等）+ localStorage 小配置' : 'localStorage 降级存储'}。导出为带版本号的全量备份（含做题记录、错题、掌握度、背诵、自建题、AI 缓存、设置、试卷历史及历次作答、错题复习状态、未交卷草稿与草稿纸），不包含 API Key 与 OCR Key。</p>
+    <p class="set-hint">当前本地数据：做题 ${s.attempts} 题次 · 错题 ${s.wrongCount} 道 · 成绩摘要 ${(STORE.data.examHistory||[]).length} 份 · 题库 ${s.total} 题。存储方式：${STORE._backend === 'indexeddb' ? 'IndexedDB 分区存储（题库、记录、AI 缓存等）+ localStorage 小配置' : 'localStorage 降级存储'}。导出为带版本号的全量备份（含做题记录、错题、掌握度、背诵、自建题、AI 缓存、设置、试卷历史及历次作答、错题复习状态、未交卷草稿与草稿纸），不包含 API Key。</p>
     ${STORE._fallback ? `<p class="set-hint" style="color:var(--danger)">⚠ 当前环境无法使用 IndexedDB，已降级为 localStorage 保存，容量有限，请及时导出备份。</p>` : ''}
     <p class="set-hint" id="savePendingTip" style="color:var(--danger);display:none"></p>
     <div class="btn-row">
@@ -1850,43 +1822,6 @@ function renderSettings(){
     });
   });
 
-  // 公式识别 OCR 配置
-  const ocrDefaults = (window.FormulaOCR && window.FormulaOCR.PROVIDERS) || {
-    simpletex: { defaultBase: 'https://server.simpletex.cn' },
-    mathpix: { defaultBase: 'https://api.mathpix.com' },
-    custom: { defaultBase: '' }
-  };
-  const syncOcrPlaceholder = () => {
-    const p = $('#setOcrProvider').value;
-    const baseInput = $('#setOcrBase');
-    const dft = (ocrDefaults[p] && ocrDefaults[p].defaultBase) || '';
-    baseInput.placeholder = p === 'custom' ? 'https://your-ocr-api.example.com/recognize' : (dft ? '留空使用默认地址：' + dft : '请填写接口地址');
-  };
-  $('#setOcrProvider').addEventListener('change', syncOcrPlaceholder);
-  syncOcrPlaceholder();
-  $('#setOcrSave').addEventListener('click', async ()=>{
-    const o = STORE.data.settings.ocr;
-    o.provider = $('#setOcrProvider').value;
-    o.baseUrl = $('#setOcrBase').value.trim();
-    o.apiKey = $('#setOcrKey').value.trim();
-    o.timeoutMs = Math.min(60000, Math.max(2000, parseInt($('#setOcrTimeout').value)||15000));
-    try{
-      await STORE.saveSettings();
-      updateSaveStatus();
-      renderSettings();
-      toast(o.provider && o.apiKey ? 'OCR 配置已保存，可在草稿纸点击「∑ 识别公式」' : '已保存（服务商或 Key 为空，识别功能暂不可用）','success');
-    }catch(err){ handleSaveError(err,'OCR 配置保存失败'); }
-  });
-  $('#setOcrClear').addEventListener('click', async ()=>{
-    STORE.data.settings.ocr = Object.assign({}, SETTINGS_DEFAULTS.ocr);
-    renderSettings();
-    try{
-      await STORE.saveSettings();
-      updateSaveStatus();
-      toast('OCR 配置已清除','success');
-    }catch(err){ handleSaveError(err,'OCR 配置清除保存失败'); }
-  });
-
   // 数据管理
   const backupAdapters = () => ({
     storage: localStorage,
@@ -1936,7 +1871,7 @@ function renderSettings(){
   });
   $('#setImport').addEventListener('click',()=>{
     modal('导入学习数据',
-      '<p class="set-hint">选择或粘贴此前导出的 JSON 备份文件。导入前会自动保留当前数据，格式或版本校验失败、写入中断时自动回滚；将恢复做题记录、错题、掌握度、背诵、成绩摘要、自建题、AI 缓存、设置、试卷历史及历次作答、错题复习状态、未交卷考试草稿与草稿纸。已保存的 API Key 与 OCR Key 不受影响，迁移自动备份不会作为正式数据导入。</p>'+
+      '<p class="set-hint">选择或粘贴此前导出的 JSON 备份文件。导入前会自动保留当前数据，格式或版本校验失败、写入中断时自动回滚；将恢复做题记录、错题、掌握度、背诵、成绩摘要、自建题、AI 缓存、设置、试卷历史及历次作答、错题复习状态、未交卷考试草稿与草稿纸。已保存的 API Key 不受影响，迁移自动备份不会作为正式数据导入。</p>'+
       '<div class="field"><label>选择备份文件（.json）</label><input type="file" id="impDataFile" accept=".json,application/json"></div>'+
       '<textarea id="impDataText" style="min-height:180px" placeholder="粘贴导出的 JSON..."></textarea>',
       '<button class="btn btn-outline" data-close>取消</button><button class="btn btn-primary" id="impDataGo">导入</button>', true);
@@ -1961,7 +1896,7 @@ function renderSettings(){
         const res = await window.DataBackup.importPayload(backupAdapters(), obj);
         STORE.data = res.mainData;
         STORE.data.settings = Object.assign({}, SETTINGS_DEFAULTS, STORE.data.settings || {});
-        STORE.data.settings.ocr = Object.assign({}, SETTINGS_DEFAULTS.ocr, STORE.data.settings.ocr || {});
+        delete STORE.data.settings.ocr;
         exam = null;
         closeModal(); applyTheme(); updateBadges(); renderSettings();
         toast('学习数据已导入','success');
@@ -1989,7 +1924,7 @@ function renderSettings(){
     });
   });
   $('#setResetAll').addEventListener('click',()=>{
-    modal('恢复全部默认','<p>将清空所有本地学习数据（含试卷历史、未交卷草稿、草稿纸与迁移备份），把题库恢复为初始题库（自建题也会清除），外观、刷题偏好与 AI/OCR 接口配置（含 Key）也会重置为默认值。此操作不可撤销。</p>',
+    modal('恢复全部默认','<p>将清空所有本地学习数据（含试卷历史、未交卷草稿、草稿纸与迁移备份），把题库恢复为初始题库（自建题也会清除），外观、刷题偏好与 AI 接口配置（含 Key）也会重置为默认值。此操作不可撤销。</p>',
       '<button class="btn btn-outline" data-close>取消</button><button class="btn btn-danger" id="confirmResetAll">确认恢复</button>');
     $('#confirmResetAll').addEventListener('click', async ()=>{
       const btn = $('#confirmResetAll');

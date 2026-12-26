@@ -82,6 +82,12 @@
     });
     return out;
   }
+  function sanitizeSettings(settings) {
+    if (!isPlainObject(settings)) return {};
+    const out = safeClone(settings);
+    delete out.ocr; // OCR 已下线：迁移时不保留 OCR 配置与 Key
+    return out;
+  }
   function normalizeData(raw, defaults) {
     const src = isPlainObject(raw) ? raw : {};
     const def = isPlainObject(defaults) ? defaults : {};
@@ -104,9 +110,7 @@
     out.aiGenerated = Array.isArray(src.aiGenerated)
       ? src.aiGenerated.filter(isPlainObject).map(safeClone)
       : (Array.isArray(def.aiGenerated) ? safeClone(def.aiGenerated) : []);
-    out.settings = isPlainObject(src.settings)
-      ? safeClone(src.settings)
-      : (isPlainObject(def.settings) ? safeClone(def.settings) : {});
+    out.settings = sanitizeSettings(isPlainObject(src.settings) ? src.settings : def.settings);
     return out;
   }
 
@@ -242,7 +246,7 @@
     out.recite = isPlainObject(src.recite) ? safeClone(src.recite) : {};
     out.examHistory = Array.isArray(src.examHistory) ? src.examHistory.filter(isPlainObject).map(safeClone) : [];
     out.aiGenerated = Array.isArray(src.aiGenerated) ? src.aiGenerated.filter(isPlainObject).map(safeClone) : [];
-    out.settings = isPlainObject(src.settings) ? safeClone(src.settings) : {};
+    out.settings = sanitizeSettings(src.settings);
 
     const currentIds = new Set(merged.questions.map(q => idKey(q.id)));
     const unmappedRecords = [];

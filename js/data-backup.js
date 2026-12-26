@@ -1,7 +1,7 @@
 /* ============================================================
  * 学习数据全量备份 / 恢复 / 清空（零依赖，可独立测试）
  * - 统一导出文件带 schemaVersion，覆盖主数据、试卷历史、草稿、草稿纸与错题复习状态
- * - 导出排除 API Key / OCR Key；迁移备份只用于回滚，不作为正式学习数据导入
+ * - 导出排除 API Key 与已下线的 OCR 配置；迁移备份只用于回滚，不作为正式学习数据导入
  * - 导入前校验格式与版本，先自动保留当前数据；任一步失败回滚，避免半套数据
  * ============================================================ */
 (function (root) {
@@ -64,12 +64,7 @@
   function sanitizeSettings(settings) {
     const out = isPlainObject(settings) ? safeClone(settings) : {};
     delete out.apiKey;
-    if (isPlainObject(out.ocr)) {
-      out.ocr = safeClone(out.ocr);
-      out.ocr.apiKey = '';
-    } else if (out.ocr !== undefined) {
-      delete out.ocr;
-    }
+    delete out.ocr;
     return out;
   }
 
@@ -228,15 +223,8 @@
     const imp = isPlainObject(importedSettings) ? importedSettings : {};
     const base = isPlainObject(baseSettings) ? baseSettings : {};
     const apiKey = typeof cur.apiKey === 'string' ? cur.apiKey : '';
-    const ocrKey = cur.ocr && typeof cur.ocr.apiKey === 'string' ? cur.ocr.apiKey : '';
     const settings = Object.assign({}, base, imp, { apiKey });
-    settings.ocr = Object.assign(
-      {},
-      isPlainObject(base.ocr) ? base.ocr : {},
-      isPlainObject(cur.ocr) ? cur.ocr : {},
-      isPlainObject(imp.ocr) ? imp.ocr : {},
-      { apiKey: ocrKey }
-    );
+    delete settings.ocr; // OCR 已下线：旧备份中的 OCR 配置与 Key 一律忽略
     return settings;
   }
 
@@ -270,7 +258,7 @@
     if (isPlainObject(data.settings)) {
       next.settings = preserveSecretKeys(current.settings, data.settings, next.settings);
     } else if (isPlainObject(current.settings)) {
-      next.settings = safeClone(current.settings);
+      next.settings = preserveSecretKeys(current.settings, current.settings, next.settings);
     }
     return next;
   }
@@ -430,6 +418,7 @@
       next.recite = {};
       next.examHistory = [];
       next.aiGenerated = [];
+      if (isPlainObject(next.settings)) delete next.settings.ocr;
       if (a.history && typeof a.history.clearAll === 'function') await a.history.clearAll();
       await writeMainData(a, next);
       if (a.mainStore) a.storage.removeItem(KEYS.MAIN); // 清理旧版正式数据/回滚备份，避免旧记录复活
@@ -448,6 +437,7 @@
     if (!a.storage) throw new Error('本地存储不可用');
     return runWithRollback(a, async () => {
       const defaults = getDefaults(a);
+      if (isPlainObject(defaults.settings)) delete defaults.settings.ocr;
       if (a.history && typeof a.history.clearAll === 'function') await a.history.clearAll();
       await writeMainData(a, defaults);
       if (a.mainStore) a.storage.removeItem(KEYS.MAIN); // 恢复默认后清理旧版数据/回滚备份

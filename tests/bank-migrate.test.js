@@ -17,7 +17,7 @@ function defaultsWith(questions) {
     recite: {},
     examHistory: [],
     aiGenerated: [],
-    settings: { theme: 'light', practiceCount: 10, apiKey: '', ocr: { provider: '', baseUrl: '', apiKey: '', timeoutMs: 15000 } }
+    settings: { theme: 'light', practiceCount: 10, apiKey: '' }
   };
 }
 
@@ -102,7 +102,10 @@ test('旧版本升级：保留做题记录、错题、掌握度、背诵、成�
   assert.deepEqual(res.data.examHistory, oldData.examHistory);
   assert.deepEqual(res.data.aiGenerated, oldData.aiGenerated);
   assert.equal(res.data.settings.apiKey, 'secret-key');
-  assert.deepEqual(res.data.settings.ocr, oldData.settings.ocr);
+  assert.equal(res.data.settings.theme, 'dark');
+  assert.equal(res.data.settings.practiceCount, 20);
+  assert.equal(Object.prototype.hasOwnProperty.call(res.data.settings, 'ocr'), false);
+  assert.ok(!JSON.stringify(res.data.settings).includes('ocr-key'));
   assert.deepEqual(res.data.futureField, { keep: true });
 
   assert.equal(storage.getItem(VER_KEY), '3');
@@ -433,6 +436,7 @@ test('真实题库升级：现有题库不重新编号，旧版数据完整保�
   assert.deepEqual(res.data.recite, oldData.recite);
   assert.deepEqual(res.data.examHistory, oldData.examHistory);
   assert.equal(res.data.settings.apiKey, 'k');
+  assert.equal(Object.prototype.hasOwnProperty.call(res.data.settings, 'ocr'), false);
   assert.equal(storage.getItem(VER_KEY), String(BANK_VERSION));
 
   const stats = BM.computeStats(res.data);

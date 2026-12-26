@@ -24,8 +24,7 @@ const DEFAULTS = {
   aiGenerated: [],
   settings: {
     theme: 'light', practiceCount: 10, autoNext: false,
-    apiBaseUrl: 'https://api.openai.com/v1', apiKey: '', apiModel: 'gpt-4o-mini',
-    ocr: { provider: '', baseUrl: '', apiKey: '', timeoutMs: 15000 }
+    apiBaseUrl: 'https://api.openai.com/v1', apiKey: '', apiModel: 'gpt-4o-mini'
   }
 };
 function legacyData() {
@@ -191,10 +190,20 @@ function makeStore(storage, extra) {
   }, extra || {}));
 }
 
-test('旧 localStorage 数据迁移到 IndexedDB，写后校验、保留旧数据，刷新不重复迁移', async () => {
+test('旧 localStorage 数据迁移到 IndexedDB，写后校验、保留旧数据并清除 OCR，刷新不重复迁移', async () => {
   const old = legacyData();
   const oldRaw = JSON.stringify(old);
-  const storage = createStorage({ [KEYS.LEGACY]: oldRaw, [KEYS.BANK_VER]: '2' });
+  const oldScrubbed = clone(old);
+  delete oldScrubbed.settings.ocr;
+  const oldScrubbedRaw = JSON.stringify(oldScrubbed);
+  const oldSettingsRaw = JSON.stringify(old.settings);
+  const backupRaw = JSON.stringify({ fromVersion: 2, toVersion: 3, raw: oldRaw });
+  const storage = createStorage({
+    [KEYS.LEGACY]: oldRaw,
+    [KEYS.SETTINGS]: oldSettingsRaw,
+    [KEYS.BACKUP]: backupRaw,
+    [KEYS.BANK_VER]: '2'
+  });
   const backend = createMemoryBackend();
   const store = makeStore(storage, { backend });
   const res = await store.init();
@@ -212,14 +221,24 @@ test('旧 localStorage 数据迁移到 IndexedDB，写后校验、保留旧数�
   assert.deepEqual(res.data.aiGenerated, old.aiGenerated);
   assert.equal(res.data.settings.theme, 'dark');
   assert.equal(res.data.settings.apiKey, 'secret-api');
-  assert.equal(res.data.settings.ocr.apiKey, 'secret-ocr');
+  assert.equal(Object.prototype.hasOwnProperty.call(res.data.settings, 'ocr'), false);
+  assert.ok(!JSON.stringify(res.data.settings).includes('secret-ocr'));
 
-  assert.equal(storage.getItem(KEYS.LEGACY), oldRaw); // 旧 localStorage 原文保留作回滚备份
+  // 旧备份保留其余内容，但已清除 OCR 配置与 Key
+  assert.equal(storage.getItem(KEYS.LEGACY), oldScrubbedRaw);
+  const persistedSettings = JSON.parse(storage.getItem(KEYS.SETTINGS));
+  assert.equal(persistedSettings.theme, 'dark');
+  assert.equal(persistedSettings.apiKey, 'secret-api');
+  assert.equal(Object.prototype.hasOwnProperty.call(persistedSettings, 'ocr'), false);
+  const backupAfter = JSON.parse(storage.getItem(KEYS.BACKUP));
+  assert.ok(!JSON.stringify(backupAfter).includes('secret-ocr'));
+  assert.ok(!('ocr' in JSON.parse(backupAfter.raw).settings));
+  assert.ok(!JSON.stringify(storage.raw()).includes('secret-ocr'));
+
   assert.equal(storage.getItem(KEYS.BANK_VER), '3');
   const meta = JSON.parse(storage.getItem(KEYS.META));
   assert.equal(meta.migrationDone, true);
   assert.equal(meta.backend, 'indexeddb');
-  assert.equal(JSON.parse(storage.getItem(KEYS.SETTINGS)).theme, 'dark');
 
   // 刷新：新实例读取同一 IndexedDB 后端，不应重复迁移
   const writeCalls = backend.calls.writeAll;
@@ -230,12 +249,55 @@ test('旧 localStorage 数据迁移到 IndexedDB，写后校验、保留旧数�
   assert.equal(backend.calls.writeAll, writeCalls);
   assert.deepEqual(res2.data.records, old.records);
   assert.deepEqual(res2.data.questions.map(q => q.id), ['q1', 'q2', 'u1']);
-  assert.equal(storage.getItem(KEYS.LEGACY), oldRaw);
+  assert.equal(Object.prototype.hasOwnProperty.call(res2.data.settings, 'ocr'), false);
+  assert.equal(storage.getItem(KEYS.LEGACY), oldScrubbedRaw);
+});
+
+test('已迁移设备启动时清除设置中历史 OCR 配置与 Key，保留主题、偏好、API Key 与学习数据', async () => {
+  const settingsRaw = JSON.stringify({
+    theme: 'dark', practiceCount: 30, autoNext: true,
+    apiBaseUrl: 'https://api.openai.com/v1', apiKey: 'secret-api', apiModel: 'gpt-4o-mini',
+    ocr: { provider: 'custom', baseUrl: 'https://ocr', apiKey: 'secret-ocr', timeoutMs: 9000 }
+  });
+  const storage = createStorage({
+    [KEYS.META]: JSON.stringify({ schemaVersion: 2, migrationDone: true, backend: 'indexeddb' }),
+    [KEYS.SETTINGS]: settingsRaw,
+    [KEYS.BANK_VER]: '3'
+  });
+  const backend = createMemoryBackend({
+    initial: {
+      questions: clone(BUILTIN),
+      records: [{ qid: 'q1', correct: true, ts: 1, mode: 'practice' }],
+      wrong: {}, mastery: {}, recite: {}, examHistory: [], aiGenerated: []
+    }
+  });
+  const store = makeStore(storage, { backend });
+  const res = await store.init();
+
+  assert.equal(res.migrated, false);
+  assert.equal(res.backend, 'indexeddb');
+  assert.equal(res.data.records.length, 1);
+  assert.deepEqual(res.data.questions, BUILTIN);
+  assert.equal(res.data.settings.theme, 'dark');
+  assert.equal(res.data.settings.practiceCount, 30);
+  assert.equal(res.data.settings.autoNext, true);
+  assert.equal(res.data.settings.apiKey, 'secret-api');
+  assert.equal(Object.prototype.hasOwnProperty.call(res.data.settings, 'ocr'), false);
+  assert.ok(!JSON.stringify(res.data.settings).includes('secret-ocr'));
+
+  const persisted = JSON.parse(storage.getItem(KEYS.SETTINGS));
+  assert.equal(persisted.theme, 'dark');
+  assert.equal(persisted.apiKey, 'secret-api');
+  assert.equal(Object.prototype.hasOwnProperty.call(persisted, 'ocr'), false);
+  assert.ok(!JSON.stringify(storage.raw()).includes('secret-ocr'));
 });
 
 test('迁移失败回滚：写入失败或校验失败时旧 localStorage 数据不被覆盖，可重试', async () => {
   const old = legacyData();
   const oldRaw = JSON.stringify(old);
+  const oldScrubbed = clone(old);
+  delete oldScrubbed.settings.ocr;
+  const oldScrubbedRaw = JSON.stringify(oldScrubbed);
 
   // 写入失败
   const storage1 = createStorage({ [KEYS.LEGACY]: oldRaw, [KEYS.BANK_VER]: '2' });
@@ -243,7 +305,7 @@ test('迁移失败回滚：写入失败或校验失败时旧 localStorage 数据
   backend1.failNextWriteAll(1);
   const store1 = makeStore(storage1, { backend: backend1 });
   await assert.rejects(() => store1.init(), /迁移本地学习数据失败/);
-  assert.equal(storage1.getItem(KEYS.LEGACY), oldRaw);
+  assert.equal(storage1.getItem(KEYS.LEGACY), oldScrubbedRaw);
   assert.equal(storage1.getItem(KEYS.META), null);
   assert.equal(storage1.getItem(KEYS.SETTINGS), null);
   assert.equal(storage1.getItem(KEYS.BANK_VER), '2');
@@ -255,7 +317,7 @@ test('迁移失败回滚：写入失败或校验失败时旧 localStorage 数据
   const res1b = await store1b.init();
   assert.equal(res1b.migrated, true);
   assert.deepEqual(res1b.data.records, old.records);
-  assert.equal(storage1.getItem(KEYS.LEGACY), oldRaw);
+  assert.equal(storage1.getItem(KEYS.LEGACY), oldScrubbedRaw);
 
   // 写入后读回校验失败
   const storage2 = createStorage({ [KEYS.LEGACY]: oldRaw, [KEYS.BANK_VER]: '2' });
@@ -263,7 +325,7 @@ test('迁移失败回滚：写入失败或校验失败时旧 localStorage 数据
   backend2.corruptNextRead();
   const store2 = makeStore(storage2, { backend: backend2 });
   await assert.rejects(() => store2.init(), /写入校验失败|迁移本地学习数据失败/);
-  assert.equal(storage2.getItem(KEYS.LEGACY), oldRaw);
+  assert.equal(storage2.getItem(KEYS.LEGACY), oldScrubbedRaw);
   assert.equal(storage2.getItem(KEYS.META), null);
   assert.equal(storage2.getItem(KEYS.SETTINGS), null);
   assert.equal(storage2.getItem(KEYS.BANK_VER), '2');
@@ -273,6 +335,9 @@ test('迁移失败回滚：写入失败或校验失败时旧 localStorage 数据
 test('IndexedDB 不可用时降级 localStorage 并明确提示，旧数据不被覆盖', async () => {
   const old = legacyData();
   const oldRaw = JSON.stringify(old);
+  const oldScrubbed = clone(old);
+  delete oldScrubbed.settings.ocr;
+  const oldScrubbedRaw = JSON.stringify(oldScrubbed);
   const storage = createStorage({ [KEYS.LEGACY]: oldRaw, [KEYS.BANK_VER]: '2' });
   const store = makeStore(storage, { indexedDB: null });
   const res = await store.init();
@@ -282,8 +347,10 @@ test('IndexedDB 不可用时降级 localStorage 并明确提示，旧数据不�
   assert.ok(res.notice && res.notice.includes('IndexedDB'));
   assert.deepEqual(res.data.records, old.records);
   assert.equal(res.data.questions.length, 3);
-  assert.equal(storage.getItem(KEYS.LEGACY), oldRaw);
+  assert.equal(Object.prototype.hasOwnProperty.call(res.data.settings, 'ocr'), false);
+  assert.equal(storage.getItem(KEYS.LEGACY), oldScrubbedRaw);
   assert.ok(storage.getItem('zsbk_math_fb_bank_v1'));
+  assert.ok(!JSON.stringify(storage.raw()).includes('secret-ocr'));
   assert.equal(JSON.parse(storage.getItem(KEYS.META)).backend, 'localstorage');
 
   // 再次打开仍走降级后端，不重复迁移
@@ -292,7 +359,8 @@ test('IndexedDB 不可用时降级 localStorage 并明确提示，旧数据不�
   assert.equal(res2.migrated, false);
   assert.equal(res2.backend, 'localstorage');
   assert.deepEqual(res2.data.records, old.records);
-  assert.equal(storage.getItem(KEYS.LEGACY), oldRaw);
+  assert.equal(Object.prototype.hasOwnProperty.call(res2.data.settings, 'ocr'), false);
+  assert.equal(storage.getItem(KEYS.LEGACY), oldScrubbedRaw);
 
   // 已迁移到 IndexedDB 后 IDB 突然不可用：明确报错，不覆盖数据
   const storage3 = createStorage({
@@ -301,7 +369,7 @@ test('IndexedDB 不可用时降级 localStorage 并明确提示，旧数据不�
   });
   const store3 = makeStore(storage3, { indexedDB: null });
   await assert.rejects(() => store3.init(), /IndexedDB 不可用/);
-  assert.equal(storage3.getItem(KEYS.LEGACY), oldRaw);
+  assert.equal(storage3.getItem(KEYS.LEGACY), oldScrubbedRaw);
 });
 
 test('旧数据损坏：保留原文与损坏备份，不覆盖原 localStorage', async () => {
@@ -528,6 +596,7 @@ test('刷新后记录、错题、掌握度、成绩、自建题一致；导入/�
   assert.equal(payload.data.records.length, 2);
   assert.equal(payload.data.customQuestions.length, 1);
   assert.equal(payload.data.examHistory.length, 1);
+  assert.equal(Object.prototype.hasOwnProperty.call(payload.data.settings, 'ocr'), false);
   assert.ok(!JSON.stringify(payload).includes('secret'));
   assert.equal(payload.history.attempts.length, 2);
   assert.deepEqual(payload.scratchpad, JSON.parse(scratchRaw));
@@ -568,7 +637,7 @@ test('刷新后记录、错题、掌握度、成绩、自建题一致；导入/�
   assert.deepEqual(afterReset.questions.map(q => q.id), ['q1', 'q2']);
   assert.equal(afterReset.settings.theme, 'light');
   assert.equal(afterReset.settings.apiKey, '');
-  assert.equal(afterReset.settings.ocr.apiKey, '');
+  assert.equal(Object.prototype.hasOwnProperty.call(afterReset.settings, 'ocr'), false);
   assert.equal(storage.getItem(KEYS.LEGACY), null);
   assert.equal(storage.getItem(DBK.DRAFT), null);
   assert.equal(storage.getItem(DBK.SCRATCHPAD), null);
