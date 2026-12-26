@@ -5,6 +5,9 @@ node_modules/
 .DS_Store
 Thumbs.db
 
+# Capacitor 网页生成产物（唯一源文件仍在仓库根目录）
+/www/
+
 *.keystore
 *.jks
 key.properties
