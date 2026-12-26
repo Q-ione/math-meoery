@@ -523,15 +523,15 @@
     const mastered = await getMeta('mastered', {});
     const extraWrong = await getMeta('extraWrong', {});
     const extraWrongAt = await getMeta('extraWrongAt', {});
-    redo.results.forEach(r => {
+    for (const r of redo.results) {
       mastered[r.key] = r.ok;
       if (!r.ok) {
         extraWrong[r.key] = (Number(extraWrong[r.key]) || 0) + 1;
         extraWrongAt[r.key] = now();
       }
-      // 同步原有错题本与掌握统计（复用 app.js 的 recordAnswer）
-      if (typeof recordAnswer === 'function') recordAnswer(r.q, r.ok, 'wrongbook');
-    });
+      // 同步原有错题本与掌握统计（复用 app.js 的 recordAnswer，等待写入）
+      if (typeof recordAnswer === 'function') await recordAnswer(r.q, r.ok, 'wrongbook');
+    }
     await Promise.all([setMeta('mastered', mastered), setMeta('extraWrong', extraWrong), setMeta('extraWrongAt', extraWrongAt)]);
     const right = redo.results.filter(r => r.ok).length;
     $('#viewWrap').innerHTML = `<div class="page-head"><h2>错题重做结果</h2><p>答对 ${right} / ${redo.results.length} 题，掌握状态已更新</p></div>

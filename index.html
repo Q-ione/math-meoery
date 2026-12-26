@@ -4,6 +4,21 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>专升本高数刷题宝 · 浙江专升本项目</title>
+<script>
+  /* 提前读取小设置中的主题，避免异步加载数据前明显闪烁 */
+  (function(){
+    try {
+      var s = null;
+      var raw = localStorage.getItem('zsbk_math_settings_v1');
+      if (raw) s = JSON.parse(raw);
+      if (!s) {
+        var old = localStorage.getItem('zsbk_math_v1');
+        if (old) { var d = JSON.parse(old); s = d && d.settings; }
+      }
+      document.documentElement.dataset.theme = (s && s.theme === 'dark') ? 'dark' : 'light';
+    } catch (e) {}
+  })();
+</script>
 <link rel="stylesheet" href="css/style.css">
 <link rel="stylesheet" href="css/scratchpad.css">
 <link rel="stylesheet" href="css/history.css">
@@ -63,7 +78,7 @@
       <div class="topbar-stats" id="topbarStats"></div>
     </header>
     <div class="view-wrap" id="viewWrap">
-      <!-- 动态内容 -->
+      <div id="appLoading" style="display:flex;align-items:center;justify-content:center;min-height:50vh;color:var(--muted);font-size:14px">正在加载本地学习数据…</div>
     </div>
   </main>
 </div>
@@ -83,6 +98,7 @@
 <script src="js/data-questions.js"></script>
 <script src="js/bank-migrate.js"></script>
 <script src="js/data-backup.js"></script>
+<script src="js/storage-layer.js"></script>
 <script src="js/app.js"></script>
 <!-- 试卷历史 / 错题复习模块（须在 app.js 之后加载） -->
 <script src="js/history.js"></script>

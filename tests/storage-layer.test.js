@@ -1,0 +1,581 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const MathStorage = require('../js/storage-layer.js');
+const BankMigrate = require('../js/bank-migrate.js');
+const DataBackup = require('../js/data-backup.js');
+
+const KEYS = MathStorage.KEYS;
+const DBK = DataBackup.KEYS;
+function clone(v) { return JSON.parse(JSON.stringify(v)); }
+
+const BUILTIN = [
+  { id: 'q1', no: 1, chapter: 1, kp: 'k1', type: 'fill', difficulty: 1, stem: '题1', answer: '1', analysis: '析1' },
+  { id: 'q2', no: 2, chapter: 1, kp: 'k1', type: 'choice', difficulty: 2, stem: '题2', options: ['甲', '乙'], answer: 'A', analysis: '析2' }
+];
+const DEFAULTS = {
+  questions: clone(BUILTIN),
+  records: [],
+  wrong: {},
+  mastery: {},
+  recite: {},
+  examHistory: [],
+  aiGenerated: [],
+  settings: {
+    theme: 'light', practiceCount: 10, autoNext: false,
+    apiBaseUrl: 'https://api.openai.com/v1', apiKey: '', apiModel: 'gpt-4o-mini',
+    ocr: { provider: '', baseUrl: '', apiKey: '', timeoutMs: 15000 }
+  }
+};
+function legacyData() {
+  return {
+    questions: [
+      { id: 'q1', no: 1, chapter: 1, kp: 'k1', type: 'fill', difficulty: 1, stem: '旧题1', answer: '1', analysis: '析1' },
+      { id: 'q2', no: 2, chapter: 1, kp: 'k1', type: 'choice', difficulty: 2, stem: '旧题2', options: ['甲', '乙'], answer: 'A', analysis: '析2' },
+      { id: 'u1', chapter: 1, kp: 'k1', type: 'fill', difficulty: 2, stem: '自建题', answer: 'x', analysis: '自建' }
+    ],
+    records: [
+      { qid: 'q1', correct: true, ts: 1, mode: 'practice' },
+      { qid: 'q2', correct: false, ts: 2, mode: 'practice' }
+    ],
+    wrong: { q2: { count: 1, lastTs: 2, chapter: 1, kp: 'k1' } },
+    mastery: { k1: { right: 1, total: 2 } },
+    recite: { k1: 'known' },
+    examHistory: [{ score: 100, full: 150, right: 20, total: 26, ts: 3 }],
+    aiGenerated: [{ id: 'ai1', stem: 'AI 缓存' }],
+    settings: {
+      theme: 'dark', practiceCount: 20, autoNext: true,
+      apiBaseUrl: 'https://api.openai.com/v1', apiKey: 'secret-api', apiModel: 'gpt-4o-mini',
+      ocr: { provider: 'custom', baseUrl: 'https://ocr', apiKey: 'secret-ocr', timeoutMs: 9000 }
+    }
+  };
+}
+
+function createStorage(initial) {
+  const map = new Map();
+  Object.keys(initial || {}).forEach(k => {
+    if (initial[k] !== null && initial[k] !== undefined) map.set(k, String(initial[k]));
+  });
+  const failOnceKeys = new Set();
+  return {
+    getItem(k) { return map.has(k) ? map.get(k) : null; },
+    setItem(k, v) {
+      if (failOnceKeys.has(k)) { failOnceKeys.delete(k); throw new Error('storage failed once: ' + k); }
+      map.set(k, String(v));
+    },
+    removeItem(k) { map.delete(k); },
+    failOnce(k) { failOnceKeys.add(k); },
+    raw() { return Object.fromEntries(map.entries()); }
+  };
+}
+
+function createMemoryBackend(opts) {
+  const o = opts || {};
+  let state = {
+    found: false, questions: [], records: [], wrong: {}, mastery: {}, recite: {},
+    examHistory: [], aiGenerated: [], revision: 0
+  };
+  if (o.initial) state = Object.assign({ found: true, revision: 0 }, clone(o.initial));
+  const calls = {
+    writeAll: 0, recordAnswer: 0, appendRecord: 0, saveBank: 0,
+    savePartition: 0, updatePartition: 0, clearAll: 0, loadAll: 0
+  };
+  let failWriteAll = 0, failRecordAnswer = 0, failSavePartition = 0, failSaveBank = 0, corruptRead = false;
+  function conflict(partition, expectedRev, cur, value) {
+    const e = new Error('conflict');
+    e.code = 'STORAGE_CONFLICT';
+    e.partition = partition;
+    e.expectedRev = expectedRev;
+    e.currentRev = cur;
+    e.currentValue = clone(value);
+    return e;
+  }
+  const api = {
+    kind: o.kind || 'indexeddb',
+    calls,
+    async init() {},
+    async loadAll() {
+      calls.loadAll++;
+      if (corruptRead) {
+        corruptRead = false;
+        return { found: true, questions: [], records: [], wrong: {}, mastery: {}, recite: {}, examHistory: [], aiGenerated: [], revision: state.revision };
+      }
+      return clone(state);
+    },
+    async writeAll(data) {
+      calls.writeAll++;
+      if (failWriteAll > 0) { failWriteAll--; throw new Error('mock writeAll failed'); }
+      state = {
+        found: true,
+        questions: clone(data.questions || []),
+        records: clone(data.records || []),
+        wrong: clone(data.wrong || {}),
+        mastery: clone(data.mastery || {}),
+        recite: clone(data.recite || {}),
+        examHistory: clone(data.examHistory || []),
+        aiGenerated: clone(data.aiGenerated || []),
+        revision: state.revision + 1
+      };
+      return { revision: state.revision };
+    },
+    async recordAnswer(record, updaters) {
+      calls.recordAnswer++;
+      if (failRecordAnswer > 0) { failRecordAnswer--; throw new Error('mock recordAnswer failed'); }
+      state.records.push(clone(record));
+      const values = {};
+      Object.keys(updaters || {}).forEach(k => {
+        const next = updaters[k](clone(state[k]));
+        state[k] = clone(next);
+        values[k] = clone(next);
+      });
+      state.revision++;
+      return { revision: state.revision, values: clone(values) };
+    },
+    async appendRecord(record) {
+      calls.appendRecord++;
+      return api.recordAnswer(record, {});
+    },
+    async saveBank(questions, expectedRev) {
+      calls.saveBank++;
+      if (failSaveBank > 0) { failSaveBank--; throw new Error('mock saveBank failed'); }
+      if (expectedRev !== undefined && Number(expectedRev) !== state.revision) {
+        throw conflict('bank', expectedRev, state.revision, state.questions);
+      }
+      state.questions = clone(questions || []);
+      state.revision++;
+      return { revision: state.revision };
+    },
+    async savePartition(key, value, expectedRev) {
+      calls.savePartition++;
+      if (failSavePartition > 0) { failSavePartition--; throw new Error('mock savePartition failed'); }
+      if (expectedRev !== undefined && Number(expectedRev) !== state.revision) {
+        throw conflict(key, expectedRev, state.revision, state[key]);
+      }
+      state[key] = clone(value);
+      state.revision++;
+      return { revision: state.revision };
+    },
+    async updatePartition(key, updater) {
+      calls.updatePartition++;
+      const next = updater(clone(state[key]));
+      state[key] = clone(next);
+      state.revision++;
+      return { value: clone(next), revision: state.revision };
+    },
+    async clearAll() {
+      calls.clearAll++;
+      state = {
+        found: false, questions: [], records: [], wrong: {}, mastery: {}, recite: {},
+        examHistory: [], aiGenerated: [], revision: state.revision + 1
+      };
+    },
+    failNextWriteAll(n) { failWriteAll = n || 1; },
+    failNextRecordAnswer(n) { failRecordAnswer = n || 1; },
+    failNextSavePartition(n) { failSavePartition = n || 1; },
+    failNextSaveBank(n) { failSaveBank = n || 1; },
+    corruptNextRead() { corruptRead = true; },
+    snapshot() { return clone(state); }
+  };
+  return api;
+}
+
+function makeStore(storage, extra) {
+  return MathStorage.createStorage(Object.assign({
+    storage,
+    defaults: DEFAULTS,
+    builtinQuestions: BUILTIN,
+    bankVersion: 3,
+    bankMigrator: BankMigrate,
+    BroadcastChannel: null
+  }, extra || {}));
+}
+
+test('旧 localStorage 数据迁移到 IndexedDB，写后校验、保留旧数据，刷新不重复迁移', async () => {
+  const old = legacyData();
+  const oldRaw = JSON.stringify(old);
+  const storage = createStorage({ [KEYS.LEGACY]: oldRaw, [KEYS.BANK_VER]: '2' });
+  const backend = createMemoryBackend();
+  const store = makeStore(storage, { backend });
+  const res = await store.init();
+
+  assert.equal(res.migrated, true);
+  assert.equal(res.backend, 'indexeddb');
+  assert.equal(res.fallback, false);
+  assert.equal(backend.calls.writeAll, 1);
+  assert.deepEqual(res.data.questions.map(q => q.id), ['q1', 'q2', 'u1']);
+  assert.deepEqual(res.data.records, old.records);
+  assert.deepEqual(res.data.wrong, old.wrong);
+  assert.deepEqual(res.data.mastery, old.mastery);
+  assert.deepEqual(res.data.recite, old.recite);
+  assert.deepEqual(res.data.examHistory, old.examHistory);
+  assert.deepEqual(res.data.aiGenerated, old.aiGenerated);
+  assert.equal(res.data.settings.theme, 'dark');
+  assert.equal(res.data.settings.apiKey, 'secret-api');
+  assert.equal(res.data.settings.ocr.apiKey, 'secret-ocr');
+
+  assert.equal(storage.getItem(KEYS.LEGACY), oldRaw); // 旧 localStorage 原文保留作回滚备份
+  assert.equal(storage.getItem(KEYS.BANK_VER), '3');
+  const meta = JSON.parse(storage.getItem(KEYS.META));
+  assert.equal(meta.migrationDone, true);
+  assert.equal(meta.backend, 'indexeddb');
+  assert.equal(JSON.parse(storage.getItem(KEYS.SETTINGS)).theme, 'dark');
+
+  // 刷新：新实例读取同一 IndexedDB 后端，不应重复迁移
+  const writeCalls = backend.calls.writeAll;
+  const store2 = makeStore(storage, { backend });
+  const res2 = await store2.init();
+  assert.equal(res2.migrated, false);
+  assert.equal(res2.fresh, false);
+  assert.equal(backend.calls.writeAll, writeCalls);
+  assert.deepEqual(res2.data.records, old.records);
+  assert.deepEqual(res2.data.questions.map(q => q.id), ['q1', 'q2', 'u1']);
+  assert.equal(storage.getItem(KEYS.LEGACY), oldRaw);
+});
+
+test('迁移失败回滚：写入失败或校验失败时旧 localStorage 数据不被覆盖，可重试', async () => {
+  const old = legacyData();
+  const oldRaw = JSON.stringify(old);
+
+  // 写入失败
+  const storage1 = createStorage({ [KEYS.LEGACY]: oldRaw, [KEYS.BANK_VER]: '2' });
+  const backend1 = createMemoryBackend();
+  backend1.failNextWriteAll(1);
+  const store1 = makeStore(storage1, { backend: backend1 });
+  await assert.rejects(() => store1.init(), /迁移本地学习数据失败/);
+  assert.equal(storage1.getItem(KEYS.LEGACY), oldRaw);
+  assert.equal(storage1.getItem(KEYS.META), null);
+  assert.equal(storage1.getItem(KEYS.SETTINGS), null);
+  assert.equal(storage1.getItem(KEYS.BANK_VER), '2');
+  assert.ok(backend1.calls.clearAll >= 1);
+  assert.equal(backend1.snapshot().found, false);
+
+  // 重试成功
+  const store1b = makeStore(storage1, { backend: backend1 });
+  const res1b = await store1b.init();
+  assert.equal(res1b.migrated, true);
+  assert.deepEqual(res1b.data.records, old.records);
+  assert.equal(storage1.getItem(KEYS.LEGACY), oldRaw);
+
+  // 写入后读回校验失败
+  const storage2 = createStorage({ [KEYS.LEGACY]: oldRaw, [KEYS.BANK_VER]: '2' });
+  const backend2 = createMemoryBackend();
+  backend2.corruptNextRead();
+  const store2 = makeStore(storage2, { backend: backend2 });
+  await assert.rejects(() => store2.init(), /写入校验失败|迁移本地学习数据失败/);
+  assert.equal(storage2.getItem(KEYS.LEGACY), oldRaw);
+  assert.equal(storage2.getItem(KEYS.META), null);
+  assert.equal(storage2.getItem(KEYS.SETTINGS), null);
+  assert.equal(storage2.getItem(KEYS.BANK_VER), '2');
+  assert.ok(backend2.calls.clearAll >= 1);
+});
+
+test('IndexedDB 不可用时降级 localStorage 并明确提示，旧数据不被覆盖', async () => {
+  const old = legacyData();
+  const oldRaw = JSON.stringify(old);
+  const storage = createStorage({ [KEYS.LEGACY]: oldRaw, [KEYS.BANK_VER]: '2' });
+  const store = makeStore(storage, { indexedDB: null });
+  const res = await store.init();
+
+  assert.equal(res.backend, 'localstorage');
+  assert.equal(res.fallback, true);
+  assert.ok(res.notice && res.notice.includes('IndexedDB'));
+  assert.deepEqual(res.data.records, old.records);
+  assert.equal(res.data.questions.length, 3);
+  assert.equal(storage.getItem(KEYS.LEGACY), oldRaw);
+  assert.ok(storage.getItem('zsbk_math_fb_bank_v1'));
+  assert.equal(JSON.parse(storage.getItem(KEYS.META)).backend, 'localstorage');
+
+  // 再次打开仍走降级后端，不重复迁移
+  const store2 = makeStore(storage, { indexedDB: null });
+  const res2 = await store2.init();
+  assert.equal(res2.migrated, false);
+  assert.equal(res2.backend, 'localstorage');
+  assert.deepEqual(res2.data.records, old.records);
+  assert.equal(storage.getItem(KEYS.LEGACY), oldRaw);
+
+  // 已迁移到 IndexedDB 后 IDB 突然不可用：明确报错，不覆盖数据
+  const storage3 = createStorage({
+    [KEYS.META]: JSON.stringify({ schemaVersion: 2, migrationDone: true, backend: 'indexeddb' }),
+    [KEYS.LEGACY]: oldRaw
+  });
+  const store3 = makeStore(storage3, { indexedDB: null });
+  await assert.rejects(() => store3.init(), /IndexedDB 不可用/);
+  assert.equal(storage3.getItem(KEYS.LEGACY), oldRaw);
+});
+
+test('旧数据损坏：保留原文与损坏备份，不覆盖原 localStorage', async () => {
+  const raw = '{broken-json';
+  const storage = createStorage({ [KEYS.LEGACY]: raw, [KEYS.BANK_VER]: '2' });
+  const backend = createMemoryBackend();
+  const store = makeStore(storage, { backend });
+  const res = await store.init();
+
+  assert.equal(res.backend, 'indexeddb');
+  assert.ok(res.notice.includes('损坏'));
+  assert.equal(storage.getItem(KEYS.LEGACY), raw);
+  assert.equal(JSON.parse(storage.getItem(KEYS.CORRUPT_BACKUP)).raw, raw);
+  assert.equal(res.data.records.length, 0);
+  assert.equal(res.data.questions.length, 2);
+  const meta = JSON.parse(storage.getItem(KEYS.META));
+  assert.equal(meta.legacyCorrupt, true);
+});
+
+test('答题只追加记录并更新小分区：100 次作答不重写题库、不整包重写', async () => {
+  const storage = createStorage({});
+  const backend = createMemoryBackend();
+  const store = makeStore(storage, { backend });
+  await store.init();
+
+  const writeAllBefore = backend.calls.writeAll;
+  const saveBankBefore = backend.calls.saveBank;
+  const recBefore = backend.calls.recordAnswer;
+  for (let i = 0; i < 100; i++) {
+    const correct = i < 50;
+    const ts = i + 1;
+    await store.recordAnswer(
+      { qid: 'q1', correct, ts, mode: 'practice' },
+      {
+        wrong: latest => {
+          const w = Object.assign({}, latest);
+          if (!correct) {
+            const cur = w.q1 || { count: 0, lastTs: 0, chapter: 1, kp: 'k1' };
+            w.q1 = Object.assign({}, cur, { count: (Number(cur.count) || 0) + 1, lastTs: ts, chapter: 1, kp: 'k1' });
+          } else if (w.q1) {
+            delete w.q1;
+          }
+          return w;
+        },
+        mastery: latest => {
+          const m = Object.assign({}, latest);
+          const cur = m.k1 || { right: 0, total: 0 };
+          m.k1 = { right: (Number(cur.right) || 0) + (correct ? 1 : 0), total: (Number(cur.total) || 0) + 1 };
+          return m;
+        }
+      }
+    );
+  }
+  assert.equal(backend.calls.writeAll, writeAllBefore);
+  assert.equal(backend.calls.saveBank, saveBankBefore);
+  assert.equal(backend.calls.recordAnswer, recBefore + 100);
+
+  const loaded = await store.loadMainData();
+  assert.equal(loaded.questions.length, 2);
+  assert.equal(loaded.records.length, 100);
+  assert.deepEqual(loaded.mastery.k1, { right: 50, total: 100 });
+  assert.equal(loaded.wrong.q1.count, 50);
+});
+
+test('保存失败保留待保存数据并可重试，成功前不误报完成', async () => {
+  const storage = createStorage({});
+  const backend = createMemoryBackend();
+  const store = makeStore(storage, { backend });
+  await store.init();
+
+  backend.failNextRecordAnswer(1);
+  await assert.rejects(() => store.recordAnswer(
+    { qid: 'q1', correct: true, ts: 10, mode: 'practice' },
+    { mastery: latest => Object.assign({}, latest, { k1: { right: 1, total: 1 } }) }
+  ));
+  assert.equal(store.hasPending(), true);
+  assert.equal(store.getPendingCount(), 1);
+  assert.equal((await store.loadMainData()).records.length, 0);
+
+  const retry = await store.flushPending();
+  assert.equal(retry.ok, true);
+  assert.equal(store.hasPending(), false);
+  assert.equal((await store.loadMainData()).records.length, 1);
+
+  backend.failNextSavePartition(1);
+  await assert.rejects(() => store.savePartition('recite', { k1: 'known' }));
+  assert.equal(store.hasPending(), true);
+  const retry2 = await store.flushPending();
+  assert.equal(retry2.ok, true);
+  assert.deepEqual((await store.loadMainData()).recite, { k1: 'known' });
+
+  // 多个待保存操作连续失败后重试：前序操作推进修订号不应导致后续待保存操作误判冲突
+  backend.failNextRecordAnswer(1);
+  backend.failNextSavePartition(1);
+  await assert.rejects(() => store.recordAnswer(
+    { qid: 'q2', correct: false, ts: 20, mode: 'practice' },
+    { wrong: latest => Object.assign({}, latest, { q2: { count: 1 } }) }
+  ));
+  await assert.rejects(() => store.savePartition('recite', { k1: 'unknown' }));
+  assert.equal(store.getPendingCount(), 2);
+  const retry3 = await store.flushPending();
+  assert.equal(retry3.ok, true);
+  const afterRetry3 = await store.loadMainData();
+  assert.equal(afterRetry3.records.length, 2);
+  assert.equal(afterRetry3.wrong.q2.count, 1);
+  assert.deepEqual(afterRetry3.recite, { k1: 'unknown' });
+});
+
+test('双标签页并发：旧快照写入被修订号冲突拒绝，增量更新与追加记录不互相覆盖', async () => {
+  const storage = createStorage({});
+  const backend = createMemoryBackend();
+  const tabA = makeStore(storage, { backend });
+  const tabB = makeStore(storage, { backend });
+  await tabA.init();
+  await tabB.init();
+  assert.equal(tabA.revision, tabB.revision);
+
+  // A 写入错题本后，B 仍持有旧修订号，B 的旧快照写入必须被拒绝
+  await tabA.savePartition('wrong', { q1: { count: 1, lastTs: 1, chapter: 1, kp: 'k1' } });
+  let conflict = null;
+  try {
+    await tabB.savePartition('wrong', { q2: { count: 9, lastTs: 2, chapter: 1, kp: 'k1' } });
+  } catch (e) { conflict = e; }
+  assert.ok(conflict);
+  assert.equal(conflict.code, 'STORAGE_CONFLICT');
+  assert.equal(conflict.partition, 'wrong');
+  assert.ok(conflict.currentValue.q1);
+  assert.equal(backend.snapshot().wrong.q2, undefined);
+  assert.equal(backend.snapshot().wrong.q1.count, 1);
+  assert.equal(tabB.hasPending(), false);
+
+  // 增量更新读取最新值后合并，不静默覆盖另一标签页的数据
+  await tabA.updatePartition('wrong', latest => Object.assign({}, latest, { q1: { count: 1 } }));
+  await tabB.updatePartition('wrong', latest => Object.assign({}, latest, { q2: { count: 2 } }));
+  assert.ok(backend.snapshot().wrong.q1);
+  assert.ok(backend.snapshot().wrong.q2);
+
+  // 两个标签页同时追加记录，两条都保留
+  await Promise.all([
+    tabA.recordAnswer({ qid: 'q1', correct: true, ts: 11, mode: 'practice' }, {}),
+    tabB.recordAnswer({ qid: 'q2', correct: false, ts: 12, mode: 'practice' }, {})
+  ]);
+  const records = (await tabA.loadMainData()).records;
+  assert.equal(records.length, 2);
+  assert.deepEqual(records.map(r => r.qid).sort(), ['q1', 'q2']);
+
+  // 题库旧快照覆盖也被拒绝
+  await tabA.saveBank([BUILTIN[0]]);
+  let bankConflict = null;
+  try { await tabB.saveBank([BUILTIN[1]]); } catch (e) { bankConflict = e; }
+  assert.ok(bankConflict);
+  assert.equal(bankConflict.code, 'STORAGE_CONFLICT');
+  assert.deepEqual(backend.snapshot().questions.map(q => q.id), ['q1']);
+});
+
+test('刷新后记录、错题、掌握度、成绩、自建题一致；导入/清空/恢复默认走新存储层', async () => {
+  const storage = createStorage({});
+  const backend = createMemoryBackend();
+  const store = makeStore(storage, { backend });
+  await store.init();
+
+  // 自建题保存（只重写题库分区）
+  const bank = clone(BUILTIN).concat([{ id: 'u1', chapter: 1, kp: 'k1', type: 'fill', difficulty: 2, stem: '自建', answer: 'x', analysis: '自建' }]);
+  await store.saveBank(bank);
+  // 答题：记录/错题/掌握度
+  await store.recordAnswer(
+    { qid: 'q1', correct: true, ts: 1, mode: 'practice' },
+    {
+      wrong: latest => Object.assign({}, latest),
+      mastery: latest => Object.assign({}, latest, { k1: { right: 1, total: 1 } })
+    }
+  );
+  await store.recordAnswer(
+    { qid: 'u1', correct: false, ts: 2, mode: 'practice' },
+    {
+      wrong: latest => Object.assign({}, latest, { u1: { count: 1, lastTs: 2, chapter: 1, kp: 'k1' } }),
+      mastery: latest => Object.assign({}, latest, { k1: { right: 1, total: 2 } })
+    }
+  );
+  await store.savePartition('examHistory', [{ score: 100, full: 150, right: 20, total: 26, ts: 3 }]);
+  await store.savePartition('recite', { k1: 'known' });
+  await store.savePartition('aiGenerated', [{ id: 'ai1' }]);
+
+  // 刷新后一致
+  const store2 = makeStore(storage, { backend });
+  const reloaded = await store2.init();
+  assert.equal(reloaded.data.records.length, 2);
+  assert.deepEqual(reloaded.data.wrong.u1, { count: 1, lastTs: 2, chapter: 1, kp: 'k1' });
+  assert.deepEqual(reloaded.data.mastery.k1, { right: 1, total: 2 });
+  assert.deepEqual(reloaded.data.examHistory, [{ score: 100, full: 150, right: 20, total: 26, ts: 3 }]);
+  assert.deepEqual(reloaded.data.questions.map(q => q.id), ['q1', 'q2', 'u1']);
+
+  // 准备草稿、草稿纸、历史适配器与旧版 localStorage 备份
+  const draftRaw = JSON.stringify({ version: 1, drafts: { p1: { version: 1, key: 'p1', paperId: 'p1', status: 'in_progress', answers: { q1: '1' }, questions: BUILTIN } } });
+  const scratchRaw = JSON.stringify({ open: true, tool: 'pen', color: '#2563eb', size: 4, strokes: [{ tool: 'pen', color: '#2563eb', size: 4, points: [{ x: 1, y: 2, p: 0.5 }] }], panel: { x: 0, y: 0, w: 400, h: 320 } });
+  storage.setItem(DBK.DRAFT, draftRaw);
+  storage.setItem(DBK.SCRATCHPAD, scratchRaw);
+  storage.setItem(KEYS.LEGACY, '{"old":"legacy-backup"}');
+  storage.setItem(KEYS.BACKUP, '{"old":"backup"}');
+  storage.setItem(KEYS.CORRUPT_BACKUP, '{"old":"corrupt"}');
+  const historyState = { version: 1, papers: [{ id: 'p1' }], attempts: [{ id: 'a1', paperId: 'p1' }, { id: 'a2', paperId: 'p1' }], meta: { mastered: { 'p1::q1': true } } };
+  const historyAdapter = {
+    async exportData() { return clone(historyState); },
+    async replaceAll(next) { Object.assign(historyState, clone(next)); },
+    async clearAll() { historyState.version = 1; historyState.papers = []; historyState.attempts = []; historyState.meta = {}; }
+  };
+  let scratchState = JSON.parse(scratchRaw);
+  const scratchAdapter = {
+    getState() { return clone(scratchState); },
+    restoreState(next) { scratchState = clone(next); },
+    clearDraft() { scratchState = null; }
+  };
+  const adapters = {
+    storage,
+    mainStore: store2,
+    history: historyAdapter,
+    scratchpad: scratchAdapter,
+    defaults: () => clone(DEFAULTS),
+    builtinQuestions: BUILTIN,
+    bankVersion: 3
+  };
+
+  const payload = await DataBackup.createExport(adapters);
+  assert.equal(payload.data.records.length, 2);
+  assert.equal(payload.data.customQuestions.length, 1);
+  assert.equal(payload.data.examHistory.length, 1);
+  assert.ok(!JSON.stringify(payload).includes('secret'));
+  assert.equal(payload.history.attempts.length, 2);
+  assert.deepEqual(payload.scratchpad, JSON.parse(scratchRaw));
+
+  // 清空：新存储中的记录/分区、历史、草稿、草稿纸、旧版备份都被清理，题库与设置保留
+  await DataBackup.clearLearningData(adapters);
+  const afterClear = await store2.loadMainData();
+  assert.equal(afterClear.records.length, 0);
+  assert.deepEqual(afterClear.wrong, {});
+  assert.deepEqual(afterClear.mastery, {});
+  assert.equal(afterClear.examHistory.length, 0);
+  assert.deepEqual(afterClear.questions.map(q => q.id), ['q1', 'q2', 'u1']);
+  assert.equal(storage.getItem(KEYS.LEGACY), null);
+  assert.equal(storage.getItem(KEYS.BACKUP), null);
+  assert.equal(storage.getItem(KEYS.CORRUPT_BACKUP), null);
+  assert.equal(storage.getItem(DBK.DRAFT), null);
+  assert.equal(storage.getItem(DBK.SCRATCHPAD), null);
+  assert.equal(historyState.attempts.length, 0);
+  assert.equal(scratchState, null);
+
+  // 导入：恢复全部数据，自建题不重复
+  await DataBackup.importPayload(adapters, payload);
+  const afterImport = await store2.loadMainData();
+  assert.equal(afterImport.records.length, 2);
+  assert.ok(afterImport.wrong.u1);
+  assert.deepEqual(afterImport.mastery.k1, { right: 1, total: 2 });
+  assert.equal(afterImport.examHistory.length, 1);
+  assert.deepEqual(afterImport.questions.map(q => q.id), ['q1', 'q2', 'u1']);
+  assert.equal(historyState.attempts.length, 2);
+  assert.ok(storage.getItem(DBK.DRAFT));
+  assert.ok(storage.getItem(DBK.SCRATCHPAD));
+  assert.ok(scratchState && scratchState.strokes.length === 1);
+
+  // 恢复默认：新存储回到默认题库/空数据/默认设置
+  await DataBackup.resetAllDefaults(adapters);
+  const afterReset = await store2.loadMainData();
+  assert.equal(afterReset.records.length, 0);
+  assert.deepEqual(afterReset.questions.map(q => q.id), ['q1', 'q2']);
+  assert.equal(afterReset.settings.theme, 'light');
+  assert.equal(afterReset.settings.apiKey, '');
+  assert.equal(afterReset.settings.ocr.apiKey, '');
+  assert.equal(storage.getItem(KEYS.LEGACY), null);
+  assert.equal(storage.getItem(DBK.DRAFT), null);
+  assert.equal(storage.getItem(DBK.SCRATCHPAD), null);
+  assert.equal(historyState.attempts.length, 0);
+  // 重新打开页面读取新存储层，仍是恢复默认后的结果
+  const store3 = makeStore(storage, { backend });
+  const reopened = await store3.init();
+  assert.equal(reopened.data.records.length, 0);
+  assert.deepEqual(reopened.data.questions.map(q => q.id), ['q1', 'q2']);
+});

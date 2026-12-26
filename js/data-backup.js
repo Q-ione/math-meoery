@@ -46,6 +46,20 @@
     const parsed = parseJSON(readRaw(adapters.storage, KEYS.MAIN), null);
     return isPlainObject(parsed) ? parsed : {};
   }
+  async function getCurrentMainDataAsync(adapters) {
+    if (adapters.mainStore && typeof adapters.mainStore.getMainData === 'function') {
+      const d = await adapters.mainStore.getMainData();
+      return isPlainObject(d) ? safeClone(d) : {};
+    }
+    return getCurrentMainData(adapters);
+  }
+  async function writeMainData(adapters, data) {
+    if (adapters.mainStore && typeof adapters.mainStore.replaceMainData === 'function') {
+      await adapters.mainStore.replaceMainData(data);
+      return;
+    }
+    adapters.storage.setItem(KEYS.MAIN, JSON.stringify(data));
+  }
 
   function sanitizeSettings(settings) {
     const out = isPlainObject(settings) ? safeClone(settings) : {};
@@ -130,7 +144,7 @@
   async function createExport(adapters) {
     const a = adapters || {};
     if (!a.storage) throw new Error('本地存储不可用');
-    const mainData = getCurrentMainData(a);
+    const mainData = await getCurrentMainDataAsync(a);
     let history = { version: 1, papers: [], attempts: [], meta: {} };
     if (a.history && typeof a.history.exportData === 'function') {
       history = await a.history.exportData();
@@ -246,8 +260,8 @@
     return out;
   }
 
-  function buildLegacyMain(adapters, data) {
-    const current = getCurrentMainData(adapters);
+  async function buildLegacyMain(adapters, data) {
+    const current = await getCurrentMainDataAsync(adapters);
     const next = getDefaults(adapters);
     ['records', 'wrong', 'mastery', 'recite', 'examHistory', 'aiGenerated'].forEach(k => {
       if (data[k] !== undefined) next[k] = safeClone(data[k]);
@@ -261,8 +275,8 @@
     return next;
   }
 
-  function buildNewMain(adapters, payload) {
-    const current = getCurrentMainData(adapters);
+  async function buildNewMain(adapters, payload) {
+    const current = await getCurrentMainDataAsync(adapters);
     const next = getDefaults(adapters);
     const currentQuestions = Array.isArray(current.questions) && current.questions.length
       ? safeClone(current.questions)
@@ -289,6 +303,10 @@
     if (adapters.history && typeof adapters.history.exportData === 'function') {
       history = await adapters.history.exportData();
     }
+    let mainData = null;
+    if (adapters.mainStore && typeof adapters.mainStore.getMainData === 'function') {
+      mainData = await adapters.mainStore.getMainData();
+    }
     return {
       raw: {
         main: readRaw(storage, KEYS.MAIN),
@@ -299,6 +317,7 @@
         backups
       },
       history,
+      mainData,
       scratchpadState: readScratchpadState(adapters)
     };
   }
@@ -320,6 +339,10 @@
           adapters.scratchpad.clearDraft(true);
         }
       } catch (e) { errors.push(e); }
+    }
+    if (snapshot.mainData && adapters.mainStore && typeof adapters.mainStore.replaceMainData === 'function') {
+      try { await adapters.mainStore.replaceMainData(snapshot.mainData); }
+      catch (e) { errors.push(e); }
     }
     restore(KEYS.MAIN, snapshot.raw.main);
     restore(KEYS.DRAFT, snapshot.raw.draft);
@@ -359,15 +382,15 @@
     }
     return runWithRollback(a, async () => {
       if (validated.legacy) {
-        const nextMain = buildLegacyMain(a, validated.payload.data);
-        a.storage.setItem(KEYS.MAIN, JSON.stringify(nextMain));
+        const nextMain = await buildLegacyMain(a, validated.payload.data);
+        await writeMainData(a, nextMain);
         return { legacy: true, schemaVersion: 1, mainData: nextMain, scratchpad: undefined };
       }
       const p = validated.payload;
-      const nextMain = buildNewMain(a, p);
+      const nextMain = await buildNewMain(a, p);
       const draftStore = normalizeDraftStore(p.drafts);
       const scratchpad = isPlainObject(p.scratchpad) ? safeClone(p.scratchpad) : null;
-      a.storage.setItem(KEYS.MAIN, JSON.stringify(nextMain));
+      await writeMainData(a, nextMain);
       a.storage.setItem(KEYS.DRAFT, JSON.stringify(draftStore));
       if (scratchpad) a.storage.setItem(KEYS.SCRATCHPAD, JSON.stringify(scratchpad));
       else a.storage.removeItem(KEYS.SCRATCHPAD);
@@ -399,7 +422,7 @@
     const a = adapters || {};
     if (!a.storage) throw new Error('本地存储不可用');
     return runWithRollback(a, async () => {
-      const current = getCurrentMainData(a);
+      const current = await getCurrentMainDataAsync(a);
       const next = safeClone(current);
       next.records = [];
       next.wrong = {};
@@ -408,7 +431,8 @@
       next.examHistory = [];
       next.aiGenerated = [];
       if (a.history && typeof a.history.clearAll === 'function') await a.history.clearAll();
-      a.storage.setItem(KEYS.MAIN, JSON.stringify(next));
+      await writeMainData(a, next);
+      if (a.mainStore) a.storage.removeItem(KEYS.MAIN); // 清理旧版正式数据/回滚备份，避免旧记录复活
       a.storage.removeItem(KEYS.DRAFT);
       a.storage.removeItem(KEYS.SCRATCHPAD);
       a.storage.removeItem(KEYS.HISTORY_FALLBACK);
@@ -425,7 +449,8 @@
     return runWithRollback(a, async () => {
       const defaults = getDefaults(a);
       if (a.history && typeof a.history.clearAll === 'function') await a.history.clearAll();
-      a.storage.setItem(KEYS.MAIN, JSON.stringify(defaults));
+      await writeMainData(a, defaults);
+      if (a.mainStore) a.storage.removeItem(KEYS.MAIN); // 恢复默认后清理旧版数据/回滚备份
       a.storage.removeItem(KEYS.DRAFT);
       a.storage.removeItem(KEYS.SCRATCHPAD);
       a.storage.removeItem(KEYS.HISTORY_FALLBACK);

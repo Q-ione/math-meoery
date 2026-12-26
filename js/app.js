@@ -1,6 +1,6 @@
 /* ============================================================
  * 专升本高数刷题宝 - 核心逻辑
- * 数据持久化：localStorage
+ * 数据持久化：IndexedDB 分区存储 + localStorage 小配置/迁移标记
  * ============================================================ */
 
 /* ---------- 存储层 ---------- */
@@ -30,41 +30,38 @@ const STORE = {
       recite: {},         // 背诵标记 {kpId: 'known'|'unknown'}
       examHistory: [],    // 组卷成绩
       aiGenerated: [],    // AI生成题缓存
-      settings: {...SETTINGS_DEFAULTS}            // 用户设置
+      settings: Object.assign({}, SETTINGS_DEFAULTS, { ocr: Object.assign({}, SETTINGS_DEFAULTS.ocr) })
     };
   },
   bankVerKey: 'zsbk_math_bank_ver',
   stemPatchKey: 'zsbk_math_stem_ver',
-  load(){
+  _storage: null,
+  async load(){
     const curVer = (typeof BANK_VERSION !== 'undefined') ? BANK_VERSION : 1;
-    // 题库版本迁移：保留全部学习数据与自建题，按 id/题号/内容映射旧记录，迁移前自动备份
-    if (typeof window !== 'undefined' && window.BankMigrate && typeof window.BankMigrate.load === 'function') {
-      const res = window.BankMigrate.load({
-        storage: localStorage,
-        dataKey: this.key,
-        versionKey: this.bankVerKey,
-        backupKey: window.BankMigrate.BACKUP_KEY,
-        corruptBackupKey: window.BankMigrate.CORRUPT_BACKUP_KEY,
-        defaults: this.defaults(),
-        newQuestions: QUESTION_BANK,
-        curVersion: curVer
-      });
-      this.data = res.data;
-      this._migrated = !!res.migrated;
-      this._migrationFailed = !!res.failed;
-      this._migrationReport = res.report || null;
-    } else {
-      // 兜底：缺少迁移模块时只做安全读取，绝不因版本变化清空学习数据
-      try {
-        const raw = localStorage.getItem(this.key);
-        const parsed = raw ? JSON.parse(raw) : null;
-        this.data = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : this.defaults();
-      } catch(e){ this.data = this.defaults(); }
-    }
-    // 兼容性：补齐字段
+    const store = window.MathStorage.createStorage({
+      storage: localStorage,
+      indexedDB: (typeof indexedDB !== 'undefined' ? indexedDB : null),
+      defaults: this.defaults(),
+      builtinQuestions: QUESTION_BANK,
+      bankVersion: curVer,
+      bankMigrator: window.BankMigrate,
+      legacyKey: this.key,
+      settingsKey: 'zsbk_math_settings_v1',
+      metaKey: 'zsbk_math_storage_meta_v1',
+      bankVersionKey: this.bankVerKey,
+      backupKey: (window.BankMigrate && window.BankMigrate.BACKUP_KEY) || 'zsbk_math_backup',
+      corruptBackupKey: (window.BankMigrate && window.BankMigrate.CORRUPT_BACKUP_KEY) || 'zsbk_math_corrupt_backup'
+    });
+    const res = await store.init();
+    this._storage = store;
+    this.data = res.data;
+    this._migrated = !!res.migrated;
+    this._fallback = !!res.fallback;
+    this._notice = res.notice || '';
+    this._backend = res.backend;
+    // 兼容性：补齐字段与设置
     const d = this.defaults();
     for (const k in d) if (this.data[k] === undefined) this.data[k] = d[k];
-    // 设置字段合并，补齐后续新增的配置项
     this.data.settings = Object.assign({}, SETTINGS_DEFAULTS, this.data.settings || {});
     this.data.settings.ocr = Object.assign({}, SETTINGS_DEFAULTS.ocr, this.data.settings.ocr || {});
     // 题干措辞补丁：仅同步个别重名题的题干，不动题号与个人做题记录
@@ -74,23 +71,52 @@ const STORE = {
         q279: '下列广义积分发散的是（ ）【第1组】',
         q281: '下列广义积分发散的是（ ）【第2组】'
       };
-      (this.data.questions || []).forEach(q => { if (patches[q.id]) q.stem = patches[q.id]; });
+      let changed = false;
+      (this.data.questions || []).forEach(q => {
+        if (patches[q.id] && q.stem !== patches[q.id]) { q.stem = patches[q.id]; changed = true; }
+      });
+      if (changed) { try { await this.saveBank(); } catch(e) { /* 已进入待保存队列 */ } }
       try { localStorage.setItem(this.stemPatchKey, '1'); } catch(e){}
-      this.save();
     }
     return this.data;
   },
-  save(){
-    try { localStorage.setItem(this.key, JSON.stringify(this.data)); return true; }
-    catch(e){ toast('存储空间不足','error'); return false; }
+  async reload(){
+    if (!this._storage) return this.data;
+    this.data = await this._storage.loadMainData();
+    this.data.settings = Object.assign({}, SETTINGS_DEFAULTS, this.data.settings || {});
+    this.data.settings.ocr = Object.assign({}, SETTINGS_DEFAULTS.ocr, this.data.settings.ocr || {});
+    return this.data;
   },
-  reset(){ this.data = this.defaults(); this.save(); }
+  async saveSettings(){
+    if (!this._storage) throw new Error('存储尚未初始化');
+    const s = await this._storage.saveSettings(this.data.settings);
+    this.data.settings = s;
+    return s;
+  },
+  async saveBank(){
+    if (!this._storage) throw new Error('存储尚未初始化');
+    return this._storage.saveBank(this.data.questions);
+  },
+  async savePartition(key){
+    if (!this._storage) throw new Error('存储尚未初始化');
+    return this._storage.savePartition(key, this.data[key]);
+  },
+  async updatePartition(key, updater){
+    if (!this._storage) throw new Error('存储尚未初始化');
+    const res = await this._storage.updatePartition(key, updater);
+    this.data[key] = res.value;
+    return res.value;
+  },
+  hasPending(){ return !!(this._storage && this._storage.hasPending()); },
+  getPendingCount(){ return this._storage ? this._storage.getPendingCount() : 0; },
+  async flushPending(){ return this._storage ? this._storage.flushPending() : { ok: true, remaining: 0 }; },
+  onExternalChange(fn){ if (this._storage) this._storage.onExternalChange(fn); },
+  reset(){ this.data = this.defaults(); }
 };
-STORE.load();
 function applyTheme(){
+  if (!STORE.data || !STORE.data.settings) return;
   document.documentElement.dataset.theme = STORE.data.settings.theme === 'dark' ? 'dark' : 'light';
 }
-applyTheme();
 
 /* ---------- 工具函数 ---------- */
 const $ = (s, root=document) => root.querySelector(s);
@@ -108,6 +134,31 @@ function toast(msg, type=''){
   el.innerHTML = (type==='success'?'✓ ':type==='error'?'✕ ':'') + esc(msg);
   $('#toastRoot').appendChild(el);
   setTimeout(()=>{ el.style.opacity='0'; el.style.transition='opacity .3s'; setTimeout(()=>el.remove(),300); }, 2600);
+}
+
+/* 保存状态与失败处理：写入成功后才提示成功；失败保留待保存数据并明确提示，可重试 */
+function updateSaveStatus(){
+  const el = document.getElementById('savePendingTip');
+  if(!el) return;
+  const n = STORE.getPendingCount();
+  el.textContent = n ? `有 ${n} 项数据尚未写入，请点击「重试保存」` : '';
+  el.style.display = n ? '' : 'none';
+  const btn = document.getElementById('setRetrySave');
+  if(btn) btn.disabled = !n;
+}
+function handleSaveError(err, prefix){
+  const msg = (err && err.message) ? err.message : '未知错误';
+  if(err && err.code === 'STORAGE_CONFLICT'){
+    toast('检测到其他标签页已更新数据，正在重新加载最新数据，请重试本次操作','error');
+    STORE.reload().then(()=>{
+      applyTheme(); updateBadges(); updateSaveStatus();
+      if(currentView === 'settings') renderSettings();
+      else if(currentView !== 'quiz' && currentView !== 'exam') renderView(currentView);
+    }).catch(()=>{});
+  } else {
+    toast((prefix || '保存失败') + '：' + msg + '（数据已保留在待保存队列，可在设置中重试保存）','error');
+  }
+  updateSaveStatus();
 }
 
 function modal(title, bodyHtml, footHtml, wide=false){
@@ -164,25 +215,52 @@ function calcWeak(){
   return arr.sort((a,b)=>b.score-a.score);
 }
 
-/* 记录一次作答 */
-function recordAnswer(q, correct, mode='practice'){
+/* 记录一次作答：追加记录 + 小分区更新错题/掌握度，不重写题库与整个 records 数组 */
+async function recordAnswer(q, correct, mode='practice'){
   const d = STORE.data;
-  d.records.push({qid:q.id, correct, ts:now(), mode});
-  // 知识点掌握度
-  if(!d.mastery[q.kp]) d.mastery[q.kp]={right:0,total:0};
-  d.mastery[q.kp].total++;
-  if(correct) d.mastery[q.kp].right++;
-  // 错题本
-  if(!correct){
-    if(!d.wrong[q.id]) d.wrong[q.id]={count:0, lastTs:0, chapter:q.chapter, kp:q.kp};
-    d.wrong[q.id].count++;
-    d.wrong[q.id].lastTs=now();
-  } else {
-    // 答对了就从错题本移除（重刷掌握）
-    if(d.wrong[q.id]) delete d.wrong[q.id];
-  }
-  STORE.save();
+  const ts = now();
+  const rec = {qid:q.id, correct, ts, mode};
+  const wrongUpdater = latest => {
+    const w = latest && typeof latest === 'object' && !Array.isArray(latest) ? Object.assign({}, latest) : {};
+    if(!correct){
+      const cur = w[q.id] && typeof w[q.id] === 'object' ? w[q.id] : {count:0, lastTs:0, chapter:q.chapter, kp:q.kp};
+      w[q.id] = Object.assign({}, cur, {
+        count: (Number(cur.count) || 0) + 1,
+        lastTs: ts,
+        chapter: q.chapter,
+        kp: q.kp
+      });
+    } else if(w[q.id]){
+      delete w[q.id]; // 答对了就从错题本移除（重刷掌握）
+    }
+    return w;
+  };
+  const masteryUpdater = latest => {
+    const m = latest && typeof latest === 'object' && !Array.isArray(latest) ? Object.assign({}, latest) : {};
+    const cur = m[q.kp] && typeof m[q.kp] === 'object' ? m[q.kp] : {right:0, total:0};
+    m[q.kp] = {
+      right: (Number(cur.right) || 0) + (correct ? 1 : 0),
+      total: (Number(cur.total) || 0) + 1
+    };
+    return m;
+  };
+  // 先更新内存，失败时保留待保存数据；成功后用存储层最新值覆盖（合并其他标签页写入）
+  d.records.push(rec);
+  d.wrong = wrongUpdater(d.wrong);
+  d.mastery = masteryUpdater(d.mastery);
   updateBadges();
+  try {
+    const res = await STORE._storage.recordAnswer(rec, { wrong: wrongUpdater, mastery: masteryUpdater });
+    if(res && res.values){
+      if(res.values.wrong !== undefined) d.wrong = res.values.wrong;
+      if(res.values.mastery !== undefined) d.mastery = res.values.mastery;
+    }
+    updateBadges(); updateSaveStatus();
+    return true;
+  } catch(err) {
+    handleSaveError(err, '作答记录保存失败');
+    return false;
+  }
 }
 
 /* ---------- 导航 ---------- */
@@ -366,13 +444,13 @@ function renderQuiz(){
     if(window.MathInput) window.MathInput.attach($('#fillAns'));
   }
   if(!answered){
-    $('#submitAns').addEventListener('click', ()=>{
+    $('#submitAns').addEventListener('click', async ()=>{
       if(isSolve){ quiz.submitted[q.id]=true; renderQuiz(); return; }
       if(quiz.answers[q.id]===undefined || quiz.answers[q.id]===''){ toast('请先作答','error'); return; }
       quiz.submitted[q.id]=true;
       const right = quiz.answers[q.id]===q.answer || (isFill && checkFillAnswer(quiz.answers[q.id], q.answer).correct);
       if(right) quiz.correctCount++;
-      recordAnswer(q, right, quiz.mode);
+      await recordAnswer(q, right, quiz.mode);
       renderQuiz();
       // 答对且开启「自动下一题」时自动前进
       if(right && STORE.data.settings.autoNext){
@@ -381,8 +459,8 @@ function renderQuiz(){
       }
     });
   } else if(isSolve){
-    $('#selfRight').addEventListener('click', ()=>{ quiz.correctCount++; recordAnswer(q, true, quiz.mode); goNext(); });
-    $('#selfWrong').addEventListener('click', ()=>{ recordAnswer(q, false, quiz.mode); goNext(); });
+    $('#selfRight').addEventListener('click', async ()=>{ quiz.correctCount++; await recordAnswer(q, true, quiz.mode); goNext(); });
+    $('#selfWrong').addEventListener('click', async ()=>{ await recordAnswer(q, false, quiz.mode); goNext(); });
   } else {
     $('#nextQ').addEventListener('click', goNext);
   }
@@ -527,7 +605,15 @@ function renderWrong(){
       <button class="btn btn-danger btn-sm" data-del="${q.id}">移除</button>
     </div>`).join('')}</div>`;
     $$('[data-redo]').forEach(b=>b.addEventListener('click',()=>startQuiz([getQuestion(b.dataset.redo)],'wrong','错题重做')));
-    $$('[data-del]').forEach(b=>b.addEventListener('click',()=>{ delete d.wrong[b.dataset.del]; STORE.save(); updateBadges(); renderWrong(); toast('已移除','success'); }));
+    $$('[data-del]').forEach(b=>b.addEventListener('click', async ()=>{
+      delete d.wrong[b.dataset.del];
+      updateBadges(); renderWrong();
+      try{
+        await STORE.savePartition('wrong');
+        updateSaveStatus();
+        toast('已移除','success');
+      }catch(err){ handleSaveError(err,'错题本保存失败'); }
+    }));
   };
   drawList('all');
   $('#wChapter').addEventListener('change',e=>drawList(e.target.value));
@@ -535,7 +621,15 @@ function renderWrong(){
   $('#wClear').addEventListener('click',()=>{
     if(!list.length){toast('错题本已空');return;}
     modal('清空错题本','<p>确定清空全部错题记录吗？此操作不可撤销。</p>','<button class="btn btn-outline" data-close>取消</button><button class="btn btn-danger" id="confirmClear">确认清空</button>');
-    $('#confirmClear').addEventListener('click',()=>{ d.wrong={}; STORE.save(); updateBadges(); closeModal(); renderWrong(); toast('已清空','success'); });
+    $('#confirmClear').addEventListener('click', async ()=>{
+      d.wrong={};
+      updateBadges(); closeModal(); renderWrong();
+      try{
+        await STORE.savePartition('wrong');
+        updateSaveStatus();
+        toast('已清空','success');
+      }catch(err){ handleSaveError(err,'错题本保存失败'); }
+    });
   });
 }
 
@@ -647,8 +741,21 @@ function renderRecite(){
   $('#flashcard').addEventListener('click',()=>{ reciteFlipped=!reciteFlipped; renderRecite(); });
   $('#rcPrev').addEventListener('click',()=>{ reciteIdx=(reciteIdx-1+list.length)%list.length; reciteFlipped=false; renderRecite(); });
   $('#rcNext').addEventListener('click',()=>{ reciteIdx=(reciteIdx+1)%list.length; reciteFlipped=false; renderRecite(); });
-  $('#rcKnow').addEventListener('click',()=>{ d.recite[k.id]='known'; STORE.save(); renderRecite(); toast('已标记为掌握','success'); });
-  $('#rcUnknown').addEventListener('click',()=>{ d.recite[k.id]='unknown'; STORE.save(); renderRecite(); });
+  $('#rcKnow').addEventListener('click', async ()=>{
+    d.recite[k.id]='known'; renderRecite();
+    try{
+      await STORE.savePartition('recite');
+      updateSaveStatus();
+      toast('已标记为掌握','success');
+    }catch(err){ handleSaveError(err,'背诵标记保存失败'); }
+  });
+  $('#rcUnknown').addEventListener('click', async ()=>{
+    d.recite[k.id]='unknown'; renderRecite();
+    try{
+      await STORE.savePartition('recite');
+      updateSaveStatus();
+    }catch(err){ handleSaveError(err,'背诵标记保存失败'); }
+  });
 }
 
 /* ============================================================
@@ -1148,9 +1255,13 @@ function bindExamEvents(){
     submitExam();
   });
 }
-function submitExam(){
+async function submitExam(){
+  if(exam._submitting) return;
+  exam._submitting=true;
+  const submitBtn = $('#eSubmit');
+  if(submitBtn) submitBtn.disabled = true;
   exam.submitted=true;
-  // 交卷：停止草稿计时器；待正式 Attempt 记录写入成功后再清理进行中草稿（避免提交记录丢失）
+  // 交卷：停止草稿计时器；等待记录、成绩摘要与正式 Attempt 都写入成功后再清理草稿
   if(draftTimer){ clearTimeout(draftTimer); draftTimer=null; }
   const clearExamDraft=()=>{
     if(!window.ExamDraft) return;
@@ -1168,24 +1279,37 @@ function submitExam(){
     if(!secStat[q.examSection]) secStat[q.examSection]={earned:0,full:0,right:0,count:0};
     secStat[q.examSection].earned+=earned; secStat[q.examSection].full+=q.examScore;
     secStat[q.examSection].count++; if(ok) secStat[q.examSection].right++;
-    recordAnswer(q,ok,'exam');
     return {q,i,ans,ok,earned};
   });
+  let allSaved = true;
+  // 逐题追加记录（每题为独立追加写入，失败保留待保存队列）
+  for(const r of rows){
+    const ok = await recordAnswer(r.q, r.ok, 'exam');
+    if(!ok) allSaved = false;
+  }
   const total=exam.questions.length, full=exam.full;
   const pct=full?Math.round(score/full*100):0;
   STORE.data.examHistory.unshift({score,full,right,total,ts:now()});
   if(STORE.data.examHistory.length>20) STORE.data.examHistory.pop();
-  STORE.save();
+  try{
+    await STORE.savePartition('examHistory');
+    updateSaveStatus();
+  }catch(err){
+    allSaved = false;
+    handleSaveError(err, '成绩摘要保存失败');
+  }
   // 保存本次作答记录（复用上面的 rows 判分结果，不覆盖同一试卷的历史作答）
   if(window.HistoryModule){
-    Promise.resolve(exam.paperSavePromise).then(()=>{
-      if(exam.paperId) return window.HistoryModule.saveAttempt(exam, score, right, rows);
-    }).then(()=>{
-      clearExamDraft(); // 正式记录已落库，清理草稿，避免再次提示恢复
-    }).catch(()=>toast('作答记录保存失败','error'));
-  } else {
-    clearExamDraft();
+    try{
+      await Promise.resolve(exam.paperSavePromise);
+      if(exam.paperId) await window.HistoryModule.saveAttempt(exam, score, right, rows);
+    }catch(e){
+      allSaved = false;
+      toast('作答记录保存失败','error');
+    }
   }
+  if(allSaved) clearExamDraft();
+  else toast('部分交卷数据尚未写入，已保留草稿与待保存数据，请稍后重试','error');
   $('#viewWrap').innerHTML = `<div class="page-head"><h2>成绩报告</h2><p>${exam.mode==='real'?'浙江专升本高数标准卷 · ':''}客观题自动判分，计算/综合题按自评计分</p></div>
   <div class="card result-card" style="margin-bottom:20px">
     <div class="result-score">${score}<small>/ ${full} 分</small></div>
@@ -1243,10 +1367,15 @@ function renderBank(){
       <td><button class="btn btn-outline btn-sm" data-edit="${q.id}">编辑</button> <button class="btn btn-danger btn-sm" data-delete="${q.id}">删</button></td>
     </tr>`).join(''):'<tr><td colspan="7" style="text-align:center;padding:30px;color:var(--muted)">没有符合条件的题目</td></tr>';
     $$('[data-edit]').forEach(b=>b.addEventListener('click',()=>openQuestionForm(b.dataset.edit)));
-    $$('[data-delete]').forEach(b=>b.addEventListener('click',()=>{
+    $$('[data-delete]').forEach(b=>b.addEventListener('click', async ()=>{
       if(!confirm('确定删除这道题吗？'))return;
       d.questions=d.questions.filter(q=>q.id!==b.dataset.delete);
-      STORE.save(); updateBadges(); draw(); toast('已删除','success');
+      updateBadges(); draw();
+      try{
+        await STORE.saveBank();
+        updateSaveStatus();
+        toast('已删除','success');
+      }catch(err){ handleSaveError(err,'题库保存失败'); }
     }));
   };
   draw();
@@ -1258,8 +1387,14 @@ function renderBank(){
   $('#bImport').addEventListener('click',importBank);
   $('#bReset').addEventListener('click',()=>{
     modal('重置题库',`<p>将题库恢复为初始 ${QUESTION_BANK.length} 道真题，你的做题记录和错题会保留；自行新增、导入或 AI 保存的题目将被清除。确定吗？</p>`,'<button class="btn btn-outline" data-close>取消</button><button class="btn btn-danger" id="confirmReset">确认重置</button>');
-    $('#confirmReset').addEventListener('click',()=>{
-      const d=STORE.data; d.questions=QUESTION_BANK.map(q=>({...q})); STORE.save(); closeModal(); renderBank(); updateBadges(); toast('题库已重置','success');
+    $('#confirmReset').addEventListener('click', async ()=>{
+      const d=STORE.data; d.questions=QUESTION_BANK.map(q=>({...q}));
+      closeModal(); renderBank(); updateBadges();
+      try{
+        await STORE.saveBank();
+        updateSaveStatus();
+        toast('题库已重置','success');
+      }catch(err){ handleSaveError(err,'题库保存失败'); }
     });
   });
 }
@@ -1279,7 +1414,7 @@ function openQuestionForm(qid){
   modal(isEdit?'编辑题目':'新增题目',bodyHtml,`<button class="btn btn-outline" data-close>取消</button><button class="btn btn-primary" id="fSave">保存</button>`,true);
   const toggleOpts=()=>{ $('#optField').style.display=$('#fType').value==='choice'?'':'none'; };
   $('#fType').addEventListener('change',toggleOpts); toggleOpts();
-  $('#fSave').addEventListener('click',()=>{
+  $('#fSave').addEventListener('click', async ()=>{
     const stem=$('#fStem').value.trim(), ans=$('#fAns').value.trim();
     if(!stem||!ans){toast('题干和答案为必填项','error');return;}
     const type=$('#fType').value;
@@ -1293,7 +1428,12 @@ function openQuestionForm(qid){
     const d=STORE.data;
     if(isEdit){ const idx=d.questions.findIndex(x=>x.id===qid); d.questions[idx]={...q,...obj}; }
     else { obj.id='u'+now(); d.questions.push(obj); }
-    STORE.save(); closeModal(); renderBank(); updateBadges(); toast(isEdit?'已保存':'已添加','success');
+    closeModal(); renderBank(); updateBadges();
+    try{
+      await STORE.saveBank();
+      updateSaveStatus();
+      toast(isEdit?'已保存':'已添加','success');
+    }catch(err){ handleSaveError(err,'题库保存失败'); }
   });
 }
 function exportBank(){
@@ -1304,14 +1444,14 @@ function exportBank(){
 function importBank(){
   modal('导入题目','<p style="margin-bottom:10px;color:var(--muted)">粘贴 JSON 格式的题目数组（与导出格式相同）</p><textarea id="impText" style="min-height:180px" placeholder=\'[{"chapter":1,"type":"choice","stem":"...","options":["...","..."],"answer":"A","kp":"k1","difficulty":2}]\'></textarea>',
     '<button class="btn btn-outline" data-close>取消</button><button class="btn btn-primary" id="impGo">导入</button>');
-  $('#impGo').addEventListener('click',()=>{
+  $('#impGo').addEventListener('click', async ()=>{
+    let added=0, skipped=0;
     try{
       const arr=JSON.parse($('#impText').value);
       if(!Array.isArray(arr))throw new Error('不是数组');
       const norm = s => String(s || '').replace(/\s+/g, '').trim();
       const keyOf = q => JSON.stringify([norm(q.stem), (Array.isArray(q.options) ? q.options : []).map(norm), norm(q.answer)]);
       const seen = new Set(STORE.data.questions.map(keyOf));
-      let added=0, skipped=0;
       arr.forEach(q=>{
         if(!q.stem||!q.answer)return;
         const key = keyOf(q);
@@ -1320,9 +1460,13 @@ function importBank(){
         STORE.data.questions.push({id:'i'+now()+Math.random().toString(36).slice(2,6),chapter:q.chapter||1,type:q.type||'choice',kp:q.kp||'k1',difficulty:q.difficulty||2,stem:q.stem,options:Array.isArray(q.options)?q.options:null,answer:String(q.answer),analysis:q.analysis||'暂无解析'});
         added++;
       });
-      STORE.save(); closeModal(); renderBank(); updateBadges();
+    }catch(e){ toast('导入失败：格式错误','error'); return; }
+    closeModal(); renderBank(); updateBadges();
+    try{
+      await STORE.saveBank();
+      updateSaveStatus();
       toast('成功导入 '+added+' 道题'+(skipped?'，跳过 '+skipped+' 道重复题':''),'success');
-    }catch(e){ toast('导入失败：格式错误','error'); }
+    }catch(err){ handleSaveError(err,'题库保存失败'); }
   });
 }
 
@@ -1428,7 +1572,11 @@ function renderAI(){
         gen.push(q);
       }
     }
-    STORE.data.aiGenerated=gen; STORE.save();
+    STORE.data.aiGenerated=gen;
+    try{
+      await STORE.savePartition('aiGenerated');
+      updateSaveStatus();
+    }catch(err){ handleSaveError(err,'AI 缓存保存失败'); }
     drawAIResult(gen);
   });
 }
@@ -1497,10 +1645,15 @@ function drawAIResult(gen){
     </div>`).join('')}
   </div>`;
   $('#aiPractice').addEventListener('click',()=>startQuiz(gen,'ai','AI 智能出题练习'));
-  $('#aiSaveBank').addEventListener('click',()=>{
+  $('#aiSaveBank').addEventListener('click', async ()=>{
     const d=STORE.data;
     gen.forEach((g,i)=>d.questions.push({...g,id:'aiq'+now()+i}));
-    STORE.save(); updateBadges(); toast('已加入题库 '+gen.length+' 题','success');
+    updateBadges();
+    try{
+      await STORE.saveBank();
+      updateSaveStatus();
+      toast('已加入题库 '+gen.length+' 题','success');
+    }catch(err){ handleSaveError(err,'题库保存失败'); }
   });
 }
 
@@ -1601,10 +1754,13 @@ function renderSettings(){
 
   <div class="card" style="max-width:820px">
     <h3 class="section-title"><span class="bar"></span>数据管理</h3>
-    <p class="set-hint">当前本地数据：做题 ${s.attempts} 题次 · 错题 ${s.wrongCount} 道 · 成绩摘要 ${(STORE.data.examHistory||[]).length} 份 · 题库 ${s.total} 题。导出为带版本号的全量备份（含做题记录、错题、掌握度、背诵、自建题、AI 缓存、设置、试卷历史及历次作答、错题复习状态、未交卷草稿与草稿纸），不包含 API Key 与 OCR Key。</p>
+    <p class="set-hint">当前本地数据：做题 ${s.attempts} 题次 · 错题 ${s.wrongCount} 道 · 成绩摘要 ${(STORE.data.examHistory||[]).length} 份 · 题库 ${s.total} 题。存储方式：${STORE._backend === 'indexeddb' ? 'IndexedDB 分区存储（题库、记录、AI 缓存等）+ localStorage 小配置' : 'localStorage 降级存储'}。导出为带版本号的全量备份（含做题记录、错题、掌握度、背诵、自建题、AI 缓存、设置、试卷历史及历次作答、错题复习状态、未交卷草稿与草稿纸），不包含 API Key 与 OCR Key。</p>
+    ${STORE._fallback ? `<p class="set-hint" style="color:var(--danger)">⚠ 当前环境无法使用 IndexedDB，已降级为 localStorage 保存，容量有限，请及时导出备份。</p>` : ''}
+    <p class="set-hint" id="savePendingTip" style="color:var(--danger);display:none"></p>
     <div class="btn-row">
       <button class="btn btn-outline" id="setExport">导出学习数据</button>
       <button class="btn btn-outline" id="setImport">导入学习数据</button>
+      <button class="btn btn-outline" id="setRetrySave">重试保存</button>
       <button class="btn btn-danger" id="setClearRecords">清空做题记录</button>
       <button class="btn btn-danger" id="setResetAll">恢复全部默认</button>
     </div>
@@ -1617,32 +1773,49 @@ function renderSettings(){
 
   // 外观主题
   bindRadio('setTheme');
-  $$('#setTheme .radio-pill').forEach(p=>p.addEventListener('click',()=>{
+  $$('#setTheme .radio-pill').forEach(p=>p.addEventListener('click', async ()=>{
     STORE.data.settings.theme = p.dataset.v==='dark' ? 'dark' : 'light';
-    STORE.save(); applyTheme(); toast('主题已切换','success');
+    applyTheme();
+    try{
+      await STORE.saveSettings();
+      updateSaveStatus();
+      toast('主题已切换','success');
+    }catch(err){ handleSaveError(err,'设置保存失败'); }
   }));
 
   // 刷题偏好
-  $('#setCount').addEventListener('change', e=>{
+  $('#setCount').addEventListener('change', async e=>{
     const v = Math.min(100, Math.max(1, parseInt(e.target.value)||10));
     e.target.value = v;
     STORE.data.settings.practiceCount = v;
-    STORE.save(); toast('默认题目数量已保存','success');
+    try{
+      await STORE.saveSettings();
+      updateSaveStatus();
+      toast('默认题目数量已保存','success');
+    }catch(err){ handleSaveError(err,'设置保存失败'); }
   });
   bindRadio('setAutoNext');
-  $$('#setAutoNext .radio-pill').forEach(p=>p.addEventListener('click',()=>{
+  $$('#setAutoNext .radio-pill').forEach(p=>p.addEventListener('click', async ()=>{
     STORE.data.settings.autoNext = p.dataset.v==='1';
-    STORE.save(); toast('已'+(STORE.data.settings.autoNext?'开启':'关闭')+'自动下一题','success');
+    try{
+      await STORE.saveSettings();
+      updateSaveStatus();
+      toast('已'+(STORE.data.settings.autoNext?'开启':'关闭')+'自动下一题','success');
+    }catch(err){ handleSaveError(err,'设置保存失败'); }
   }));
 
   // AI 接口配置
-  $('#setApiSave').addEventListener('click',()=>{
+  $('#setApiSave').addEventListener('click', async ()=>{
     const st2 = STORE.data.settings;
     st2.apiBaseUrl = $('#setApiBase').value.trim() || 'https://api.openai.com/v1';
     st2.apiModel = $('#setApiModel').value.trim() || 'gpt-4o-mini';
     st2.apiKey = $('#setApiKey').value.trim();
-    STORE.save(); renderSettings();
-    toast(st2.apiKey?'接口配置已保存':'配置已保存（API Key 为空，仍使用内置模板）','success');
+    try{
+      await STORE.saveSettings();
+      updateSaveStatus();
+      renderSettings();
+      toast(st2.apiKey?'接口配置已保存':'配置已保存（API Key 为空，仍使用内置模板）','success');
+    }catch(err){ handleSaveError(err,'接口配置保存失败'); }
   });
   $('#setApiTest').addEventListener('click', async ()=>{
     const base = ($('#setApiBase').value.trim() || 'https://api.openai.com/v1').replace(/\/+$/,'');
@@ -1666,9 +1839,14 @@ function renderSettings(){
     if(!STORE.data.settings.apiKey){ toast('当前未配置密钥'); return; }
     modal('清除密钥','<p>确定清除已保存的 API Key 吗？清除后「AI 智能出题」将使用内置题型模板。</p>',
       '<button class="btn btn-outline" data-close>取消</button><button class="btn btn-danger" id="confirmApiClear">确认清除</button>');
-    $('#confirmApiClear').addEventListener('click',()=>{
+    $('#confirmApiClear').addEventListener('click', async ()=>{
       STORE.data.settings.apiKey = '';
-      STORE.save(); closeModal(); renderSettings(); toast('API Key 已清除','success');
+      closeModal(); renderSettings();
+      try{
+        await STORE.saveSettings();
+        updateSaveStatus();
+        toast('API Key 已清除','success');
+      }catch(err){ handleSaveError(err,'API Key 清除保存失败'); }
     });
   });
 
@@ -1686,29 +1864,57 @@ function renderSettings(){
   };
   $('#setOcrProvider').addEventListener('change', syncOcrPlaceholder);
   syncOcrPlaceholder();
-  $('#setOcrSave').addEventListener('click',()=>{
+  $('#setOcrSave').addEventListener('click', async ()=>{
     const o = STORE.data.settings.ocr;
     o.provider = $('#setOcrProvider').value;
     o.baseUrl = $('#setOcrBase').value.trim();
     o.apiKey = $('#setOcrKey').value.trim();
     o.timeoutMs = Math.min(60000, Math.max(2000, parseInt($('#setOcrTimeout').value)||15000));
-    STORE.save(); renderSettings();
-    toast(o.provider && o.apiKey ? 'OCR 配置已保存，可在草稿纸点击「∑ 识别公式」' : '已保存（服务商或 Key 为空，识别功能暂不可用）','success');
+    try{
+      await STORE.saveSettings();
+      updateSaveStatus();
+      renderSettings();
+      toast(o.provider && o.apiKey ? 'OCR 配置已保存，可在草稿纸点击「∑ 识别公式」' : '已保存（服务商或 Key 为空，识别功能暂不可用）','success');
+    }catch(err){ handleSaveError(err,'OCR 配置保存失败'); }
   });
-  $('#setOcrClear').addEventListener('click',()=>{
+  $('#setOcrClear').addEventListener('click', async ()=>{
     STORE.data.settings.ocr = Object.assign({}, SETTINGS_DEFAULTS.ocr);
-    STORE.save(); renderSettings(); toast('OCR 配置已清除','success');
+    renderSettings();
+    try{
+      await STORE.saveSettings();
+      updateSaveStatus();
+      toast('OCR 配置已清除','success');
+    }catch(err){ handleSaveError(err,'OCR 配置清除保存失败'); }
   });
 
   // 数据管理
   const backupAdapters = () => ({
     storage: localStorage,
+    mainStore: STORE._storage,
     getMainData: () => STORE.data,
     history: window.HistoryModule,
     scratchpad: window.Scratchpad,
     defaults: () => STORE.defaults(),
     builtinQuestions: QUESTION_BANK,
     bankVersion: (typeof BANK_VERSION !== 'undefined') ? BANK_VERSION : 1
+  });
+  $('#setRetrySave').addEventListener('click', async ()=>{
+    const btn = $('#setRetrySave');
+    if(btn) btn.disabled = true;
+    try{
+      const res = await STORE.flushPending();
+      if(res.ok){
+        await STORE.reload();
+        applyTheme(); updateBadges(); updateSaveStatus();
+        toast('待保存数据已写入','success');
+      }else{
+        updateSaveStatus();
+        toast('仍有 '+res.remaining+' 项数据未写入：'+((res.error && res.error.message) || '请稍后重试'),'error');
+      }
+    }catch(err){
+      toast('重试保存失败：'+((err && err.message) || '未知错误'),'error');
+      updateSaveStatus();
+    }
   });
   $('#setExport').addEventListener('click', async ()=>{
     const btn = $('#setExport');
@@ -1799,12 +2005,13 @@ function renderSettings(){
       }
     });
   });
+  updateSaveStatus();
 }
 
 /* ============================================================
- * 初始化
+ * 初始化（异步加载本地数据，加载完成后再初始化界面）
  * ============================================================ */
-function init(){
+function initUI(){
   $$('.nav-item').forEach(n=>n.addEventListener('click',()=>navigate(n.dataset.view)));
   $('#menuToggle').addEventListener('click',()=>$('#sidebar').classList.toggle('open'));
   // 键盘快捷键：答题时 A/B/C/D
@@ -1820,12 +2027,16 @@ function init(){
       else if($('#nextQ')) $('#nextQ').click();
     }
   });
-  // 页面切后台 / 锁屏 / 关闭或刷新：同步兜底保存答题草稿（只在答题页且未交卷时）
-  document.addEventListener('visibilitychange',()=>{ if(document.visibilityState==='hidden') flushDraftSave({silent:true}); });
-  window.addEventListener('pagehide',()=>{ flushDraftSave({silent:true}); });
+  // 页面切后台 / 锁屏 / 关闭或刷新：保存草稿并立即尝试冲刷待保存数据（不依赖定时器）
+  const flushOnLeave = () => {
+    flushDraftSave({silent:true});
+    STORE.flushPending().catch(()=>{});
+  };
+  document.addEventListener('visibilitychange',()=>{ if(document.visibilityState==='hidden') flushOnLeave(); });
+  window.addEventListener('pagehide', flushOnLeave);
   window.addEventListener('beforeunload', e=>{
+    flushOnLeave();
     if(currentView==='exam' && exam && !exam.submitted && hasExamWork(exam)){
-      flushDraftSave({silent:true});
       e.preventDefault();
       e.returnValue='当前作答尚未提交，确定离开吗？';
       return e.returnValue;
@@ -1842,5 +2053,40 @@ function init(){
   if (STORE._migrated) {
     setTimeout(()=>toast('题库已更新至最新 '+STORE.data.questions.length+' 题','success'), 400);
   }
+  if (STORE._notice) {
+    setTimeout(()=>toast(STORE._notice,'error'), 500);
+  }
+  STORE.onExternalChange(async ()=>{
+    try{
+      await STORE.reload();
+      applyTheme(); updateBadges(); updateSaveStatus();
+      if(currentView === 'settings') renderSettings();
+      else if(currentView !== 'quiz' && currentView !== 'exam') renderView(currentView);
+      toast('其他标签页已更新学习数据，已刷新','success');
+    }catch(e){ /* 忽略刷新失败 */ }
+  });
 }
-init();
+function showLoadError(err){
+  const msg = (err && err.message) ? err.message : '未知错误';
+  const wrap = document.getElementById('viewWrap');
+  if(wrap){
+    wrap.innerHTML = `<div class="card" style="max-width:640px;margin:40px auto;text-align:center">
+      <h2 style="margin-bottom:12px">本地学习数据加载失败</h2>
+      <p style="color:var(--muted);line-height:1.8;margin-bottom:18px">${esc(msg)}</p>
+      <button class="btn btn-primary" id="appRetryLoad">重试加载</button>
+    </div>`;
+    const btn = document.getElementById('appRetryLoad');
+    if(btn) btn.addEventListener('click',()=>location.reload());
+  }
+  toast('加载本地数据失败：'+msg,'error');
+}
+async function boot(){
+  try{
+    await STORE.load();
+    applyTheme();
+    initUI();
+  }catch(err){
+    showLoadError(err);
+  }
+}
+boot();
