@@ -2,6 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+require('../js/answer-normalize.js');
 const SM = require('../js/score-model.js');
 const BankMigrate = require('../js/bank-migrate.js');
 
@@ -225,6 +226,104 @@ test('旧 Attempt 历史详情可推导部分得分；新 Attempt results 优先
   assert.equal(newRes.correct, false);
   assert.equal(newRes.earned, 7);
   assert.equal(newRes.maxScore, 10);
+});
+
+test('填空题 acceptedAnswers：标准答案、多个可接受写法、规范化写法与命中项', () => {
+  const F = { ...FILL, id: 'qf', answer: '1/2', acceptedAnswers: ['0.5', '二分之一'] };
+  const std = SM.buildResult(F, '1/2', null, { mode: 'practice' });
+  assert.equal(std.correct, true);
+  assert.equal(std.earned, 4);
+  assert.equal(std.matchedAnswer, '1/2');
+
+  const alt = SM.buildResult(F, '0.5', null, { mode: 'practice' });
+  assert.equal(alt.correct, true);
+  assert.equal(alt.matchedAnswer, '0.5');
+
+  const altText = SM.buildResult(F, ' 二分之一 ', null, { mode: 'practice' });
+  assert.equal(altText.correct, true);
+  assert.equal(altText.matchedAnswer, '二分之一');
+
+  const latex = SM.buildResult(F, '\\frac{1}{2}', null, { mode: 'practice' });
+  assert.equal(latex.correct, true);
+  assert.equal(latex.matchedAnswer, '1/2');
+
+  const wrong = SM.buildResult(F, '0.6', null, { mode: 'practice' });
+  assert.equal(wrong.correct, false);
+  assert.equal(wrong.earned, 0);
+  assert.equal(wrong.matchedAnswer, null);
+
+  // 考试使用同一可接受答案集合，但满分取 examScore
+  const examF = { ...F, examScore: 3 };
+  const examAlt = SM.buildResult(examF, '0.5', null, { mode: 'exam', preferExamScore: true });
+  assert.equal(examAlt.correct, true);
+  assert.equal(examAlt.earned, 3);
+  assert.equal(examAlt.maxScore, 3);
+  assert.equal(examAlt.matchedAnswer, '0.5');
+  const examWrong = SM.buildResult(examF, '0.6', null, { mode: 'exam', preferExamScore: true });
+  assert.equal(examWrong.correct, false);
+  assert.equal(examWrong.earned, 0);
+  assert.equal(examWrong.maxScore, 3);
+
+  // 选择题/解答题不受 acceptedAnswers 影响
+  const choice = { ...CHOICE, acceptedAnswers: ['B'] };
+  assert.equal(SM.buildResult(choice, 'B', null, { mode: 'practice' }).correct, false);
+  const solve = { ...SOLVE, acceptedAnswers: ['7'] };
+  const solveRes = SM.buildResult(solve, '过程', 7, { mode: 'practice' });
+  assert.equal(solveRes.correct, false);
+  assert.equal(solveRes.earned, 7);
+});
+
+test('保守判分：区间/集合/多变量/不等式/方程/单位/定义域/向量矩阵不做数值采样误判', () => {
+  const AC = globalThis.AnswerCheck;
+  assert.equal(AC.exprEquivalent('x+1', '1+x'), true);
+  assert.equal(AC.exprEquivalent('x(x+1)', 'x^2+x'), true);
+  assert.equal(AC.exprEquivalent('sin(x)^2+cos(x)^2', '1'), true);
+  assert.equal(AC.exprEquivalent('sqrt(x^2)', 'x'), false);
+  assert.equal(AC.exprEquivalent('x>1', '1<x'), false);
+  assert.equal(AC.exprEquivalent('x+y', 'y+x'), false);
+  assert.equal(AC.exprEquivalent('(1,2)', '(2,1)'), false);
+  assert.equal(AC.exprEquivalent('[1,2]', '(1,2)'), false);
+  assert.equal(AC.exprEquivalent('{1,2}', '{2,1}'), false);
+  assert.equal(AC.exprEquivalent('x=1', 'x-1=0'), false);
+  assert.equal(AC.exprEquivalent('2cm', '2'), false);
+  assert.equal(AC.exprEquivalent('x>=0', '0<=x'), false);
+  assert.equal(AC.exprEquivalent('1,2', '2,1'), false);
+  assert.equal(AC.exprEquivalent('x+', 'x'), false);
+  assert.equal(AC.exprEquivalent('ln(x^2)', '2ln(x)'), false);
+  assert.equal(AC.checkAccepted('x>1', '1<x').correct, false);
+  assert.equal(AC.checkAccepted('(1,2)', '(1,2)').correct, true);
+});
+
+test('“这题判错了”更正：只修正本次记录，错题本与掌握度正确修复并保留历史错误', () => {
+  const q = { ...FILL, id: 'qfill', chapter: 1, kp: 'k1', fullScore: 4 };
+  const rec1 = { rid: 'r1', qid: 'qfill', earned: 0, maxScore: 4, correct: false, selfEvaluated: false, ts: 1 };
+  const rec2 = { rid: 'r2', qid: 'qfill', earned: 0, maxScore: 4, correct: false, selfEvaluated: false, ts: 2 };
+  let wrong = SM.updateWrongMap({}, q, rec1);
+  wrong = SM.updateWrongMap(wrong, q, rec2);
+  let mastery = SM.updateMasteryMap({}, q, rec1);
+  mastery = SM.updateMasteryMap(mastery, q, rec2);
+  assert.equal(wrong.qfill.count, 2);
+  assert.deepEqual(mastery.k1, { right: 0, total: 2 });
+
+  const patch = SM.buildCorrectionPatch({ maxScore: 4 }, 100);
+  assert.deepEqual(patch, { earned: 4, maxScore: 4, correct: true, selfEvaluated: true, corrected: true, correctedAt: 100 });
+  const corrected2 = Object.assign({}, rec2, patch);
+  wrong = SM.correctWrongMap(wrong, q, corrected2, { previousRecord: rec2, record: corrected2, records: [rec1, corrected2] });
+  assert.equal(wrong.qfill.count, 1); // 只扣本次，历史错误仍保留
+  assert.equal(wrong.qfill.lastEarned, 0);
+  assert.equal(wrong.qfill.lastMaxScore, 4);
+  mastery = SM.correctMasteryMap(mastery, q, corrected2, rec2);
+  assert.deepEqual(mastery.k1, { right: 1, total: 2 });
+
+  const corrected1 = Object.assign({}, rec1, SM.buildCorrectionPatch(rec1, 101));
+  wrong = SM.correctWrongMap(wrong, q, corrected1, { previousRecord: rec1, record: corrected1, records: [corrected1, corrected2] });
+  assert.equal(wrong.qfill, undefined);
+  mastery = SM.correctMasteryMap(mastery, q, corrected1, rec1);
+  assert.deepEqual(mastery.k1, { right: 2, total: 2 });
+
+  const created = SM.createRecord(q, { earned: 0, maxScore: 4, selfEvaluated: false, recordId: 'rid-test' }, 'practice', 50);
+  assert.equal(created.rid, 'rid-test');
+  assert.equal(SM.isRecordFullCorrect(Object.assign({}, created, patch)), true);
 });
 
 test('单题作答门闸：双击/重复提交只写一次；失败不标记完成，重试成功后只写一次', async () => {

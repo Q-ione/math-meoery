@@ -1,7 +1,7 @@
 /* ============================================================
  * 题目数据模型：统一字段、来源推断、兼容补默认值与校验
  * 字段：id, chapter, kp, type(choice/fill/solve), difficulty, stem,
- *       options, answer, analysis, fullScore, rubric,
+ *       options, answer, acceptedAnswers, analysis, fullScore, rubric,
  *       source(builtin/custom/ai)
  * 零依赖，可在浏览器与 Node 测试中共用。
  * ============================================================ */
@@ -29,6 +29,22 @@
   function normalizeOptions(options) {
     if (!Array.isArray(options)) return [];
     return options.map(o => (o === undefined || o === null ? '' : String(o)).trim());
+  }
+  // 填空题其他可接受写法：字符串数组，去空行/首尾空格/重复项，保留首次出现顺序
+  function normalizeAcceptedAnswers(list) {
+    const arr = Array.isArray(list)
+      ? list
+      : (typeof list === 'string' ? list.split(/\r?\n/) : []);
+    const seen = new Set();
+    const out = [];
+    arr.forEach(item => {
+      if (item === undefined || item === null) return;
+      const s = String(item).trim();
+      if (!s || seen.has(s)) return;
+      seen.add(s);
+      out.push(s);
+    });
+    return out;
   }
   function inferSource(q, builtinIds) {
     if (isPlainObject(q) && SOURCES.includes(q.source)) return q.source;
@@ -89,6 +105,7 @@
       out.options = null;
       out.answer = String(out.answer === undefined || out.answer === null ? '' : out.answer).trim();
     }
+    out.acceptedAnswers = normalizeAcceptedAnswers(out.acceptedAnswers);
 
     out.analysis = typeof out.analysis === 'string'
       ? out.analysis.trim()
@@ -131,6 +148,9 @@
     if (!stem) return { ok: false, error: '题干不能为空' };
     const ans = String(q.answer === undefined || q.answer === null ? '' : q.answer).trim();
     if (!ans) return { ok: false, error: type === 'choice' ? '请选择正确答案' : '参考答案不能为空' };
+    if (q.acceptedAnswers !== undefined && q.acceptedAnswers !== null && !Array.isArray(q.acceptedAnswers)) {
+      return { ok: false, error: '其他可接受写法必须是字符串数组' };
+    }
 
     if (type === 'choice') {
       const optsArr = Array.isArray(q.options) ? q.options.map(x => (x === undefined || x === null ? '' : String(x)).trim()) : [];
@@ -188,6 +208,7 @@
     isPlainObject,
     clone,
     normalizeOptions,
+    normalizeAcceptedAnswers,
     inferSource,
     defaultKpForChapter,
     normalizeQuestion,

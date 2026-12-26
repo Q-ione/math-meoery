@@ -6,6 +6,7 @@ const MathStorage = require('../js/storage-layer.js');
 const BankMigrate = require('../js/bank-migrate.js');
 const DataBackup = require('../js/data-backup.js');
 const QM = require('../js/question-model.js');
+const SM = require('../js/score-model.js');
 
 const KEYS = MathStorage.KEYS;
 const DBK = DataBackup.KEYS;
@@ -78,10 +79,10 @@ function createMemoryBackend(opts) {
   };
   if (o.initial) state = Object.assign({ found: true, revision: 0 }, clone(o.initial));
   const calls = {
-    writeAll: 0, recordAnswer: 0, appendRecord: 0, saveBank: 0,
+    writeAll: 0, recordAnswer: 0, appendRecord: 0, saveBank: 0, correctRecord: 0,
     savePartition: 0, updatePartition: 0, clearAll: 0, loadAll: 0
   };
-  let failWriteAll = 0, failRecordAnswer = 0, failSavePartition = 0, failSaveBank = 0, corruptRead = false;
+  let failWriteAll = 0, failRecordAnswer = 0, failSavePartition = 0, failSaveBank = 0, failCorrectRecord = 0, corruptRead = false;
   function conflict(partition, expectedRev, cur, value) {
     const e = new Error('conflict');
     e.code = 'STORAGE_CONFLICT';
@@ -136,6 +137,37 @@ function createMemoryBackend(opts) {
       calls.appendRecord++;
       return api.recordAnswer(record, {});
     },
+    async correctRecord(rid, patch, updaters) {
+      calls.correctRecord++;
+      if (failCorrectRecord > 0) { failCorrectRecord--; throw new Error('mock correctRecord failed'); }
+      const idx = state.records.findIndex(r => r && String(r.rid) === String(rid));
+      if (idx < 0) {
+        const e = new Error('record not found');
+        e.code = 'RECORD_NOT_FOUND';
+        throw e;
+      }
+      const previous = clone(state.records[idx]);
+      const prevMax = Number(previous.maxScore) > 0 ? Number(previous.maxScore) : 1;
+      const patchMax = patch && Number(patch.maxScore) > 0 ? Number(patch.maxScore) : prevMax;
+      if (previous.corrected === true || (previous.correct === true && Number(previous.earned) === patchMax)) {
+        return { revision: state.revision, values: {}, record: previous, alreadyCorrected: true };
+      }
+      const updated = Object.assign({}, previous, patch || {});
+      if (!patch || patch.maxScore === undefined) updated.maxScore = prevMax;
+      if (updated.correct === undefined) updated.correct = Number(updated.earned) === Number(updated.maxScore);
+      if (updated.corrected === undefined) updated.corrected = true;
+      if (updated.selfEvaluated === undefined) updated.selfEvaluated = true;
+      state.records[idx] = clone(updated);
+      const ctx = { record: clone(updated), previousRecord: clone(previous), records: clone(state.records) };
+      const values = {};
+      Object.keys(updaters || {}).forEach(k => {
+        const next = updaters[k](clone(state[k]), clone(ctx));
+        state[k] = clone(next);
+        values[k] = clone(next);
+      });
+      state.revision++;
+      return { revision: state.revision, values: clone(values), record: clone(updated), alreadyCorrected: false };
+    },
     async saveBank(questions, expectedRev) {
       calls.saveBank++;
       if (failSaveBank > 0) { failSaveBank--; throw new Error('mock saveBank failed'); }
@@ -172,6 +204,7 @@ function createMemoryBackend(opts) {
     },
     failNextWriteAll(n) { failWriteAll = n || 1; },
     failNextRecordAnswer(n) { failRecordAnswer = n || 1; },
+    failNextCorrectRecord(n) { failCorrectRecord = n || 1; },
     failNextSavePartition(n) { failSavePartition = n || 1; },
     failNextSaveBank(n) { failSaveBank = n || 1; },
     corruptNextRead() { corruptRead = true; },
@@ -477,6 +510,122 @@ test('保存失败保留待保存数据并可重试，成功前不误报完成',
   assert.equal(afterRetry3.records.length, 2);
   assert.equal(afterRetry3.wrong.q2.count, 1);
   assert.deepEqual(afterRetry3.recite, { k1: 'unknown' });
+});
+
+test('“这题判错了”更正已写入记录：不追加记录、修复错题本与掌握度、重复点击幂等、失败可重试', async () => {
+  const storage = createStorage({});
+  const backend = createMemoryBackend();
+  const store = makeStore(storage, { backend });
+  await store.init();
+  const q = { id: 'q1', chapter: 1, kp: 'k1', type: 'fill', difficulty: 1, fullScore: 4, answer: '1/2', acceptedAnswers: ['0.5'] };
+  const rec1 = { rid: 'r1', qid: 'q1', correct: false, earned: 0, maxScore: 4, selfEvaluated: false, ts: 1, mode: 'practice' };
+  const rec2 = { rid: 'r2', qid: 'q1', correct: false, earned: 0, maxScore: 4, selfEvaluated: false, ts: 2, mode: 'practice' };
+  const wrongUpdater = rec => latest => SM.updateWrongMap(latest, q, rec);
+  const masteryUpdater = rec => latest => SM.updateMasteryMap(latest, q, rec);
+  await store.recordAnswer(rec1, { wrong: wrongUpdater(rec1), mastery: masteryUpdater(rec1) });
+  await store.recordAnswer(rec2, { wrong: wrongUpdater(rec2), mastery: masteryUpdater(rec2) });
+  let data = await store.loadMainData();
+  assert.equal(data.records.length, 2);
+  assert.equal(data.wrong.q1.count, 2);
+  assert.deepEqual(data.mastery.k1, { right: 0, total: 2 });
+
+  const patch = SM.buildCorrectionPatch({ maxScore: 4 }, 100);
+  const corrected2 = Object.assign({}, rec2, patch);
+  const updaters2 = {
+    wrong: (latest, ctx) => SM.correctWrongMap(latest, q, corrected2, ctx),
+    mastery: (latest, ctx) => SM.correctMasteryMap(latest, q, corrected2, ctx && ctx.previousRecord)
+  };
+  const res = await store.correctRecord('r2', patch, updaters2);
+  assert.equal(res.alreadyCorrected, false);
+  data = await store.loadMainData();
+  assert.equal(data.records.length, 2); // 不追加新记录
+  assert.equal(data.records[1].earned, 4);
+  assert.equal(data.records[1].maxScore, 4);
+  assert.equal(data.records[1].correct, true);
+  assert.equal(data.records[1].selfEvaluated, true);
+  assert.equal(data.records[1].corrected, true);
+  assert.equal(data.wrong.q1.count, 1); // 仅扣本次错误，历史错误仍保留
+  assert.deepEqual(data.mastery.k1, { right: 1, total: 2 });
+
+  // 重复点击：幂等，不再改数据/修订号
+  const revBefore = store.revision;
+  const dup = await store.correctRecord('r2', patch, updaters2);
+  assert.equal(dup.alreadyCorrected, true);
+  assert.equal(store.revision, revBefore);
+  data = await store.loadMainData();
+  assert.equal(data.records.length, 2);
+  assert.equal(data.wrong.q1.count, 1);
+  assert.deepEqual(data.mastery.k1, { right: 1, total: 2 });
+
+  // 更正另一条历史错误：错题移除、掌握度再 +1
+  const rec1c = Object.assign({}, rec1, SM.buildCorrectionPatch(rec1, 101));
+  await store.correctRecord('r1', SM.buildCorrectionPatch(rec1, 101), {
+    wrong: (latest, ctx) => SM.correctWrongMap(latest, q, rec1c, ctx),
+    mastery: (latest, ctx) => SM.correctMasteryMap(latest, q, rec1c, ctx && ctx.previousRecord)
+  });
+  data = await store.loadMainData();
+  assert.equal(data.wrong.q1, undefined);
+  assert.deepEqual(data.mastery.k1, { right: 2, total: 2 });
+
+  // 存储失败：不改变数据、保留待保存操作，重试后生效
+  const rec3 = { rid: 'r3', qid: 'q1', correct: false, earned: 0, maxScore: 4, selfEvaluated: false, ts: 3, mode: 'practice' };
+  await store.recordAnswer(rec3, { wrong: wrongUpdater(rec3), mastery: masteryUpdater(rec3) });
+  const patch3 = SM.buildCorrectionPatch({ maxScore: 4 }, 102);
+  const rec3c = Object.assign({}, rec3, patch3);
+  const updaters3 = {
+    wrong: (latest, ctx) => SM.correctWrongMap(latest, q, rec3c, ctx),
+    mastery: (latest, ctx) => SM.correctMasteryMap(latest, q, rec3c, ctx && ctx.previousRecord)
+  };
+  backend.failNextCorrectRecord(1);
+  await assert.rejects(() => store.correctRecord('r3', patch3, updaters3));
+  assert.equal(store.hasPending(), true);
+  data = await store.loadMainData();
+  assert.equal(data.records[2].correct, false);
+  assert.equal(data.records[2].earned, 0);
+  assert.equal(data.wrong.q1.count, 1);
+  const retry = await store.flushPending();
+  assert.equal(retry.ok, true);
+  assert.equal(store.hasPending(), false);
+  data = await store.loadMainData();
+  assert.equal(data.records.length, 3);
+  assert.equal(data.records[2].correct, true);
+  assert.equal(data.records[2].earned, 4);
+  assert.equal(data.wrong.q1, undefined);
+  assert.deepEqual(data.mastery.k1, { right: 3, total: 3 });
+});
+
+test('localStorage 降级后端同样支持更正当前记录并修复错题本/掌握度', async () => {
+  const storage = createStorage({});
+  const backend = MathStorage.createLocalStorageBackend(storage);
+  const q = { id: 'q1', chapter: 1, kp: 'k1', type: 'fill', difficulty: 1, fullScore: 4, answer: '1' };
+  await backend.writeAll({
+    questions: clone(BUILTIN), records: [], wrong: {}, mastery: {}, recite: {},
+    examHistory: [], aiGenerated: [], settings: clone(DEFAULTS.settings)
+  });
+  const rec = { rid: 'lr1', qid: 'q1', correct: false, earned: 0, maxScore: 4, selfEvaluated: false, ts: 10, mode: 'practice' };
+  await backend.recordAnswer(rec, {
+    wrong: latest => SM.updateWrongMap(latest, q, rec),
+    mastery: latest => SM.updateMasteryMap(latest, q, rec)
+  });
+  const patch = SM.buildCorrectionPatch({ maxScore: 4 }, 20);
+  const corrected = Object.assign({}, rec, patch);
+  const res = await backend.correctRecord('lr1', patch, {
+    wrong: (latest, ctx) => SM.correctWrongMap(latest, q, corrected, ctx),
+    mastery: (latest, ctx) => SM.correctMasteryMap(latest, q, corrected, ctx && ctx.previousRecord)
+  });
+  assert.equal(res.alreadyCorrected, false);
+  const loaded = await backend.loadAll();
+  assert.equal(loaded.records.length, 1);
+  assert.equal(loaded.records[0].correct, true);
+  assert.equal(loaded.records[0].earned, 4);
+  assert.equal(loaded.records[0].corrected, true);
+  assert.equal(loaded.wrong.q1, undefined);
+  assert.deepEqual(loaded.mastery.k1, { right: 1, total: 1 });
+  const dup = await backend.correctRecord('lr1', patch, {});
+  assert.equal(dup.alreadyCorrected, true);
+  const after = await backend.loadAll();
+  assert.equal(after.records.length, 1);
+  assert.deepEqual(after.mastery.k1, { right: 1, total: 1 });
 });
 
 test('双标签页并发：旧快照写入被修订号冲突拒绝，增量更新与追加记录不互相覆盖', async () => {

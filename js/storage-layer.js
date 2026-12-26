@@ -244,6 +244,79 @@
       });
     }
 
+    async function correctRecord(rid, patch, updaters) {
+      return new Promise((resolve, reject) => {
+        let t;
+        try { t = db.transaction(['records', 'partitions', 'meta'], 'readwrite'); }
+        catch (e) { reject(e); return; }
+        let settled = false;
+        let result = null;
+        const fail = e => { if (!settled) { settled = true; reject(e); } };
+        const recStore = t.objectStore('records');
+        const partStore = t.objectStore('partitions');
+        const metaStore = t.objectStore('meta');
+        const keys = Object.keys(updaters || {});
+        const allRecReq = recStore.getAll();
+        const allKeyReq = recStore.getAllKeys();
+        const revReq = metaStore.get('revision');
+        const partReqs = {};
+        keys.forEach(k => { partReqs[k] = partStore.get(k); });
+        let pending = 3 + keys.length;
+        let allRecords = [], allKeys = [], rev = 0;
+        const vals = {};
+        const ready = () => {
+          pending--;
+          if (pending > 0) return;
+          const idx = allRecords.findIndex(r => r && String(r.rid) === String(rid));
+          if (idx < 0) {
+            const err = new Error('未找到要更正的作答记录');
+            err.code = 'RECORD_NOT_FOUND';
+            try { t.abort(); } catch (_) { /* 忽略 */ }
+            fail(err);
+            return;
+          }
+          try {
+            const previous = allRecords[idx];
+            const prevMax = Number(previous.maxScore) > 0 ? Number(previous.maxScore) : 1;
+            const patchMax = patch && Number(patch.maxScore) > 0 ? Number(patch.maxScore) : prevMax;
+            const already = previous.corrected === true ||
+              (previous.correct === true && Number(previous.earned) === patchMax);
+            if (already) {
+              result = { revision: rev, values: {}, record: clone(previous), alreadyCorrected: true };
+              return;
+            }
+            const updated = Object.assign({}, previous, patch || {});
+            if (!patch || patch.maxScore === undefined) updated.maxScore = prevMax;
+            if (updated.correct === undefined) updated.correct = Number(updated.earned) === Number(updated.maxScore);
+            if (updated.corrected === undefined) updated.corrected = true;
+            if (updated.selfEvaluated === undefined) updated.selfEvaluated = true;
+            allRecords[idx] = updated;
+            recStore.put(updated, allKeys[idx]);
+            const newVals = {};
+            const ctx = { record: clone(updated), previousRecord: clone(previous), records: clone(allRecords) };
+            keys.forEach(k => {
+              const current = vals[k] !== undefined ? vals[k] : emptyPartition(k);
+              const next = updaters[k](clone(current), clone(ctx));
+              newVals[k] = next;
+              partStore.put(next, k);
+            });
+            metaStore.put(rev + 1, 'revision');
+            result = { revision: rev + 1, values: newVals, record: clone(updated), alreadyCorrected: false };
+          } catch (e) {
+            try { t.abort(); } catch (_) { /* 忽略 */ }
+            fail(e);
+          }
+        };
+        allRecReq.onsuccess = () => { allRecords = Array.isArray(allRecReq.result) ? allRecReq.result : []; ready(); };
+        allKeyReq.onsuccess = () => { allKeys = Array.isArray(allKeyReq.result) ? allKeyReq.result : []; ready(); };
+        revReq.onsuccess = () => { rev = Number(revReq.result) || 0; ready(); };
+        keys.forEach(k => { partReqs[k].onsuccess = () => { vals[k] = partReqs[k].result; ready(); }; });
+        t.oncomplete = () => { if (!settled) { settled = true; resolve(result); } };
+        t.onerror = () => fail(t.error || new Error('更正失败'));
+        t.onabort = () => fail(t.error || new Error('更正被中断'));
+      });
+    }
+
     async function saveBank(questions, expectedRev) {
       return new Promise((resolve, reject) => {
         let t;
@@ -374,7 +447,7 @@
     return {
       kind: 'indexeddb',
       init: async () => { db = await openDB(); },
-      loadAll, writeAll, appendRecord, recordAnswer,
+      loadAll, writeAll, appendRecord, recordAnswer, correctRecord,
       saveBank, savePartition, updatePartition, clearAll
     };
   }
@@ -465,6 +538,47 @@
         throw e;
       }
     }
+    async function correctRecord(rid, patch, updaters) {
+      const keys = [K.records, K.rev].concat(Object.keys(updaters || {}).map(K.part));
+      const snap = snapshotKeys(keys);
+      try {
+        const records = readArr(K.records);
+        const idx = records.findIndex(r => r && String(r.rid) === String(rid));
+        if (idx < 0) {
+          const err = new Error('未找到要更正的作答记录');
+          err.code = 'RECORD_NOT_FOUND';
+          throw err;
+        }
+        const previous = clone(records[idx]);
+        const prevMax = Number(previous.maxScore) > 0 ? Number(previous.maxScore) : 1;
+        const patchMax = patch && Number(patch.maxScore) > 0 ? Number(patch.maxScore) : prevMax;
+        const already = previous.corrected === true ||
+          (previous.correct === true && Number(previous.earned) === patchMax);
+        if (already) {
+          return { revision: readRev(), values: {}, record: previous, alreadyCorrected: true };
+        }
+        const updated = Object.assign({}, previous, patch || {});
+        if (!patch || patch.maxScore === undefined) updated.maxScore = prevMax;
+        if (updated.correct === undefined) updated.correct = Number(updated.earned) === Number(updated.maxScore);
+        if (updated.corrected === undefined) updated.corrected = true;
+        if (updated.selfEvaluated === undefined) updated.selfEvaluated = true;
+        records[idx] = updated;
+        const newVals = {};
+        const ctx = { record: clone(updated), previousRecord: clone(previous), records: clone(records) };
+        Object.keys(updaters || {}).forEach(k => {
+          const next = updaters[k](clone(readPart(k)), clone(ctx));
+          newVals[k] = next;
+          storage.setItem(K.part(k), JSON.stringify(next));
+        });
+        storage.setItem(K.records, JSON.stringify(records));
+        const rev = readRev() + 1;
+        storage.setItem(K.rev, String(rev));
+        return { revision: rev, values: newVals, record: clone(updated), alreadyCorrected: false };
+      } catch (e) {
+        restoreKeys(snap);
+        throw e;
+      }
+    }
     async function saveBank(questions, expectedRev) {
       const keys = [K.bank, K.rev];
       const snap = snapshotKeys(keys);
@@ -518,7 +632,7 @@
     return {
       kind: 'localstorage',
       init: async () => {},
-      loadAll, writeAll, appendRecord, recordAnswer,
+      loadAll, writeAll, appendRecord, recordAnswer, correctRecord,
       saveBank, savePartition, updatePartition, clearAll
     };
   }
@@ -910,6 +1024,26 @@
         }
       },
 
+      // 更正已写入的单条记录（不追加新记录）；失败保留待保存操作，重试幂等
+      async correctRecord(rid, patch, updaters) {
+        try {
+          const res = await backend.correctRecord(rid, patch, updaters);
+          revision = res.revision;
+          pending = pending.filter(p => !(p.type === 'correct' && String(p.rid) === String(rid)));
+          broadcast('records');
+          return res;
+        } catch (e) {
+          const existing = pending.find(p => p.type === 'correct' && String(p.rid) === String(rid));
+          if (existing) {
+            existing.patch = clone(patch);
+            existing.updaters = updaters;
+          } else {
+            pending.push({ type: 'correct', rid, patch: clone(patch), updaters });
+          }
+          throw e;
+        }
+      },
+
       async saveBank(questions) {
         const normalizedQuestions = QM
           ? QM.normalizeQuestions(questions, { builtinQuestions })
@@ -977,6 +1111,8 @@
               res = await backend.appendRecord(op.record);
             } else if (op.type === 'answer') {
               res = await backend.recordAnswer(op.record, op.updaters);
+            } else if (op.type === 'correct') {
+              res = await backend.correctRecord(op.rid, op.patch, op.updaters);
             } else if (op.type === 'bank') {
               // 若未检测到外部写入，使用本次重试中已推进的修订号，避免被本实例前序待保存操作误判为冲突
               res = await backend.saveBank(op.value, externalDetected ? op.expectedRev : revision);
@@ -986,7 +1122,7 @@
               res = await backend.updatePartition(op.key, op.updater);
             }
             if (res && typeof res.revision === 'number') {
-              if (!externalDetected && res.revision !== revision + 1) externalDetected = true;
+              if (!res.alreadyCorrected && !externalDetected && res.revision !== revision + 1) externalDetected = true;
               revision = res.revision;
             }
           } catch (e) {

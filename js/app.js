@@ -239,8 +239,10 @@ async function recordAnswer(q, result, mode='practice', opts={}){
     maxScore = SM ? SM.resolveMaxScore(q, {mode, preferExamScore:!!o.preferExamScore}) : 10;
     earned = 0; correct = false; selfEvaluated = false;
   }
-  const rec = SM ? SM.createRecord(q, {earned, maxScore, correct, selfEvaluated}, mode, ts)
-    : {qid:q.id, correct, earned, maxScore, selfEvaluated, ts, mode};
+  const recordId = (result && typeof result==='object' && result.recordId) ? String(result.recordId) : (SM ? SM.newRecordId(ts) : ('r_'+ts+'_'+Math.random().toString(36).slice(2,10)));
+  const rec = SM ? SM.createRecord(q, {earned, maxScore, correct, selfEvaluated, recordId, corrected: result && result.corrected===true}, mode, ts)
+    : {rid:recordId, qid:q.id, correct, earned, maxScore, selfEvaluated, ts, mode};
+  if(result && typeof result==='object'){ result.recordId = rec.rid; result.ts = ts; }
   const wrongUpdater = latest => {
     if(SM) return SM.updateWrongMap(latest, q, rec);
     const w = latest && typeof latest === 'object' && !Array.isArray(latest) ? Object.assign({}, latest) : {};
@@ -302,6 +304,48 @@ async function retryPendingAnswer(){
   } catch(err) {
     handleSaveError(err, '作答记录保存失败');
     return false;
+  }
+}
+/* “这题判错了”：只更正当前已写入的作答记录为满分，不追加新记录，不修改标准答案；
+ * 同时修复错题本（只扣本次错误贡献）和知识点掌握度（本次由错转对）。失败保留待保存状态可重试。 */
+async function correctFillAnswer(q, result){
+  if(!q || q.type!=='fill' || !result || result.correct) return { status:'skipped' };
+  const rid = result.recordId;
+  if(!rid) return { status:'failed', error:new Error('缺少作答记录标识，无法更正') };
+  const maxScore = Number(result.maxScore)>0 ? Number(result.maxScore) : (SM ? SM.resolveMaxScore(q,{mode:result.mode||'practice'}) : 1);
+  const ts = now();
+  const patch = SM ? SM.buildCorrectionPatch({ maxScore }, ts) : { earned:maxScore, maxScore, correct:true, selfEvaluated:true, corrected:true, correctedAt:ts };
+  patch.earned = maxScore; patch.maxScore = maxScore; patch.correct = true; patch.selfEvaluated = true; patch.corrected = true;
+  const corrected = Object.assign({}, result, patch);
+  const wrongUpdater = (latest, ctx) => {
+    if(SM) return SM.correctWrongMap(latest, q, corrected, ctx);
+    const w = latest && typeof latest==='object' && !Array.isArray(latest) ? Object.assign({}, latest) : {};
+    const cur = w[q.id] && typeof w[q.id]==='object' ? w[q.id] : null;
+    if(cur){
+      const count = Math.max(0, (Number(cur.count)||0) - 1);
+      if(count<=0) delete w[q.id];
+      else w[q.id] = Object.assign({}, cur, { count, lastCorrect:false });
+    }
+    return w;
+  };
+  const masteryUpdater = (latest, ctx) => {
+    if(SM) return SM.correctMasteryMap(latest, q, corrected, ctx && ctx.previousRecord);
+    const m = latest && typeof latest==='object' && !Array.isArray(latest) ? Object.assign({}, latest) : {};
+    const cur = m[q.kp] && typeof m[q.kp]==='object' ? m[q.kp] : { right:0, total:0 };
+    const total = Number(cur.total)||0;
+    const right = Number(cur.right)||0;
+    const nextTotal = total>0 ? total : right+1;
+    m[q.kp] = { right: Math.min(nextTotal, right+1), total: nextTotal };
+    return m;
+  };
+  try {
+    const res = await STORE._storage.correctRecord(rid, patch, { wrong: wrongUpdater, mastery: masteryUpdater });
+    await STORE.reload();
+    updateBadges(); updateSaveStatus();
+    return { status: (res && res.alreadyCorrected) ? 'already' : 'corrected', record: res && res.record };
+  } catch(err) {
+    handleSaveError(err, '更正保存失败');
+    return { status:'failed', error: err };
   }
 }
 
@@ -418,7 +462,7 @@ function startQuiz(questions, mode, title){
   if(!questions.length){ toast('没有符合条件的题目','error'); return; }
   quiz = {
     queue:questions, idx:0, answers:{}, revealed:{}, selfScores:{},
-    results:{}, pendingResult:{}, pendingScore:{}, busy:{},
+    results:{}, pendingResult:{}, pendingScore:{}, busy:{}, correctionPending:{}, correcting:{},
     gate: SM && SM.createAnswerGate ? SM.createAnswerGate() : null,
     mode, title, finished:false
   };
@@ -484,14 +528,22 @@ function renderQuiz(){
       <div style="margin-top:6px"><span class="tag ch">${esc(chName(q.chapter))}</span><span class="tag kp">${esc(kpName(q.kp))}</span></div>
     </div>`;
   } else if(!isSolve && answered){
-    const fillRes = isFill ? checkFillAnswer(ans, q.answer) : { correct:false, formatDiff:false };
+    const fillRes = isFill ? checkFillAnswer(ans, q.answer, q.acceptedAnswers) : { correct:false, formatDiff:false };
     const right = result.correct;
+    const corrected = isFill && result.corrected===true;
+    const corrPending = isFill && !!quiz.correctionPending[q.id];
+    const canCorrect = isFill && !right && !corrected;
     feedbackHtml = `<div class="feedback ${right?'right':'wrong'}">
-      <div class="fb-title">${right?'✓ 回答正确':'✕ 回答错误'}</div>
-      ${isFill && right && fillRes.formatDiff ? `<div class="fb-hint">💡 你的写法与标准答案格式不同，但已识别为等价表达式，按正确计分。</div>` : ''}
+      <div class="fb-title">${corrected?'✓ 已更正为满分':(right?'✓ 回答正确':'✕ 回答错误')}</div>
+      ${isFill && right && fillRes.formatDiff && !corrected ? `<div class="fb-hint">💡 你的写法与标准答案格式不同，但已识别为等价表达式，按正确计分。</div>` : ''}
+      ${corrected ? `<div class="fb-hint">已按本题满分 ${result.earned}/${result.maxScore} 分更正本次作答（仅本次，不修改标准答案）。</div>` : ''}
       <div class="fb-ans"><span class="fb-label">正确答案：</span>${mhtml(q.answer)}${!isFill && q.options && q.options['ABCD'.indexOf(q.answer)] ? ' · '+mhtml(q.options['ABCD'.indexOf(q.answer)]) : ''}</div>
       <div><span class="fb-label">解析：</span>${mhtml(q.analysis||'暂无解析')}</div>
       <div style="margin-top:6px;font-weight:700">本题得分 ${result.earned}/${result.maxScore} 分</div>
+      ${canCorrect ? `<div style="margin-top:10px;padding:10px;border:1px dashed var(--border);border-radius:8px">
+        <div style="font-size:13px;color:${corrPending?'var(--danger)':'var(--muted)'}">${corrPending?'更正保存失败，尚未生效，请点击重试。':'如果你认为自动判分有误，可以将本次作答更正为满分。'}</div>
+        <button type="button" class="btn btn-outline btn-sm" id="markWrong" style="margin-top:6px">${corrPending?'重试更正':'这题判错了'}</button>
+      </div>` : ''}
       <div style="margin-top:6px"><span class="tag ch">${esc(chName(q.chapter))}</span><span class="tag kp">${esc(kpName(q.kp))}</span></div>
     </div>`;
   }
@@ -550,8 +602,8 @@ function renderQuiz(){
     }
     if(quiz.answers[q.id]===undefined || quiz.answers[q.id]===''){ toast('请先作答','error'); return; }
     const userAns = quiz.answers[q.id];
-    const right = userAns===q.answer || (isFill && checkFillAnswer(userAns, q.answer).correct);
-    const result = SM ? SM.buildResult(q, userAns, null, {mode:quiz.mode})
+    const right = userAns===q.answer || (isFill && checkFillAnswer(userAns, q.answer, q.acceptedAnswers).correct);
+    const result = SM ? SM.buildResult(q, userAns, null, {mode:quiz.mode, preferExamScore:false})
       : {correct:right, earned:right?maxScore:0, maxScore, selfEvaluated:false};
     if(quiz.gate){
       const gr = await quiz.gate.record(q.id, result, ()=>recordAnswer(q, result, quiz.mode, {preferExamScore:false}));
@@ -657,6 +709,50 @@ function renderQuiz(){
       renderQuiz();
     }
   });
+  if($('#markWrong')) $('#markWrong').addEventListener('click', ()=>{
+    if(!isFill || !result || result.correct || quiz.correcting[q.id]) return;
+    if(!result.recordId){ toast('无法定位当前作答记录，请刷新后重试','error'); return; }
+    const runCorrection = async ()=>{
+      if(quiz.correcting[q.id]) return;
+      quiz.correcting[q.id]=true;
+      if($('#markWrong')) $('#markWrong').disabled=true;
+      let ok=false;
+      if(quiz.correctionPending[q.id]){
+        ok = await retryPendingAnswer();
+      } else {
+        const r = await correctFillAnswer(q, result);
+        ok = r.status==='corrected' || r.status==='already';
+      }
+      quiz.correcting[q.id]=false;
+      if(ok){
+        const curResult = quiz.results[q.id] || result;
+        quiz.results[q.id] = Object.assign({}, curResult, {
+          correct:true, earned:maxScore, maxScore, selfEvaluated:true, corrected:true
+        });
+        delete quiz.correctionPending[q.id];
+        if(currentView==='quiz' && quiz.queue[quiz.idx] && quiz.queue[quiz.idx].id===q.id){
+          renderQuiz();
+          toast('已按满分更正本次作答','success');
+        } else {
+          updateBadges(); updateSaveStatus();
+        }
+      } else {
+        quiz.correctionPending[q.id]=true;
+        if(currentView==='quiz' && quiz.queue[quiz.idx] && quiz.queue[quiz.idx].id===q.id) renderQuiz();
+      }
+    };
+    if(quiz.correctionPending[q.id]){ runCorrection(); return; }
+    modal('这题判错了？',
+      `<p>确认后会按本题满分 <b>${maxScore}</b> 分计入本次作答，并更正当前已保存的作答记录。</p><p style="color:var(--muted);font-size:13px">只更正本次作答，不会修改标准答案；确认后只生效一次。</p>`,
+      '<button class="btn btn-outline" data-close>取消</button><button class="btn btn-primary" id="confirmCorrect">确认更正</button>');
+    const btn=$('#confirmCorrect');
+    btn.addEventListener('click', async ()=>{
+      if(btn.disabled || quiz.correcting[q.id]) return;
+      btn.disabled=true;
+      closeModal();
+      await runCorrection();
+    });
+  });
   if($('#nextQ')) $('#nextQ').addEventListener('click', goNext);
 }
 function goNext(){
@@ -668,10 +764,19 @@ function normalize(s){
   if(window.AnswerCheck) return window.AnswerCheck.normalize(s);
   return String(s).replace(/\s+/g,'').replace(/[，,]/g,',').replace(/[。．]/g,'.').toLowerCase();
 }
-// 填空判分：先比较标准化结果，再尝试简单表达式等价；不改变原有严格相等判断，只做兼容扩展
-function checkFillAnswer(user, expected){
-  if(window.AnswerCheck) return window.AnswerCheck.check(user, expected);
-  return { correct: !!user && normalize(user)===normalize(expected), formatDiff: false };
+// 填空判分：标准答案 + acceptedAnswers；先规范化精确匹配，再有限数值采样辅助（保守判分）
+function checkFillAnswer(user, expected, acceptedAnswers){
+  if(window.AnswerCheck){
+    if(typeof window.AnswerCheck.checkAccepted==='function') return window.AnswerCheck.checkAccepted(user, expected, acceptedAnswers||[]);
+    return window.AnswerCheck.check(user, expected);
+  }
+  const u = normalize(user);
+  if(!u) return { correct:false, formatDiff:false, matchedAnswer:null };
+  const list = [expected].concat(Array.isArray(acceptedAnswers)?acceptedAnswers:[]);
+  for(const c of list){
+    if(c!==undefined && c!==null && normalize(c)===u) return { correct:true, formatDiff:true, matchedAnswer:String(c) };
+  }
+  return { correct:false, formatDiff:false, matchedAnswer:null };
 }
 // 自评得分换算：兼容旧版布尔自评（true=满分/false=0分）与新版整数分值（0~满分）；满分来源由 ScoreModel 决定
 function selfEvalScore(q, val){
@@ -692,7 +797,7 @@ function judgeExamQuestion(q, ans, selfEval){
   if(SM){
     return SM.buildResult(q, ans, selfEval, {mode:'exam', preferExamScore:true}).correct;
   }
-  if(q.autoJudge) return ans===q.answer||(q.type==='fill'&&ans&&checkFillAnswer(ans, q.answer).correct);
+  if(q.autoJudge) return ans===q.answer||(q.type==='fill'&&ans&&checkFillAnswer(ans, q.answer, q.acceptedAnswers).correct);
   const sc=selfEvalScore(q, selfEval);
   return sc!==null && sc>=(q.examScore||0) && sc>0; // 主观题需自评满分才算“正确”
 }
@@ -1643,14 +1748,15 @@ function renderBank(){
       if(bankFilter.type!=='all' && q.type!==bankFilter.type) return false;
       if(bankFilter.source!=='all' && src!==bankFilter.source) return false;
       if(!kw) return true;
-      const hay=[q.stem,q.answer,q.analysis].concat(Array.isArray(q.options)?q.options:[]).concat([kpName(q.kp)]).join('\n').toLowerCase();
+      const hay=[q.stem,q.answer,q.analysis].concat(Array.isArray(q.options)?q.options:[]).concat(Array.isArray(q.acceptedAnswers)?q.acceptedAnswers:[]).concat([kpName(q.kp)]).join('\n').toLowerCase();
       return hay.includes(kw);
     });
     $('#bBody').innerHTML=list.length?list.map(q=>{
       const src=questionSource(q);
       const srcStyle=src==='custom'?'color:var(--primary);border-color:var(--primary)':src==='ai'?'color:#7c3aed;border-color:#7c3aed':'';
       const typeText=q.type==='choice'?'选择':q.type==='solve'?'解答':'填空';
-      const extra=q.type==='solve'?`<div style="font-size:11px;color:var(--muted)">满分 ${Number(q.fullScore)>0?q.fullScore:10} 分${q.rubric?' · 有评分要点':''}</div>`:'';
+      const extra=q.type==='solve'?`<div style="font-size:11px;color:var(--muted)">满分 ${Number(q.fullScore)>0?q.fullScore:10} 分${q.rubric?' · 有评分要点':''}</div>`
+        :(q.type==='fill'&&Array.isArray(q.acceptedAnswers)&&q.acceptedAnswers.length?`<div style="font-size:11px;color:var(--muted)">其他写法 ${q.acceptedAnswers.length} 个</div>`:'');
       return `<tr>
       <td>${q.chapter}</td><td>${typeText}${extra}</td>
       <td><span class="tag" style="${srcStyle}">${sourceLabel(src)}</span></td>
@@ -1712,6 +1818,7 @@ function openQuestionForm(qid){
   const initOpts=q&&Array.isArray(q.options)?q.options.slice(0,4):[];
   const initOptCount=(initType==='choice'&&initOpts.length>=2&&initOpts.length<=4)?initOpts.length:4;
   const initAns=q&&q.answer?String(q.answer).trim().toUpperCase():'A';
+  const initAccepted=q&&Array.isArray(q.acceptedAnswers)?q.acceptedAnswers.join('\n'):'';
   const initAnalysis=(q&&q.analysis&&q.analysis!=='暂无解析')?q.analysis:'';
   const bodyHtml=`<div class="form-grid">
     <div class="field"><label>章节 <span class="req">*</span></label><select id="fCh">${CHAPTERS.map(c=>`<option value="${c.id}" ${initCh==c.id?'selected':''}>第${c.id}章 ${c.name}</option>`).join('')}</select></div>
@@ -1726,6 +1833,7 @@ function openQuestionForm(qid){
     <div class="field"><label>正确答案 <span class="req">*</span></label><select id="fAnsChoice"></select></div>
   </div>
   <div class="field" id="textAnsField"><label>参考答案 <span class="req">*</span></label><textarea id="fAnsText" placeholder="填空题填最终答案，解答题填参考答案要点">${q&&q.type!=='choice'?esc(q.answer):''}</textarea></div>
+  <div class="field" id="fillAcceptedField"><label>其他可接受写法（每行一个）</label><textarea id="fAccepted" placeholder="可选，每行填写一个可接受的等价写法，例如：&#10;1/2&#10;0.5">${esc(initAccepted)}</textarea></div>
   <div id="solveFields">
     <div class="field"><label>满分（分）<span class="req">*</span></label><input type="number" id="fFullScore" min="0.5" step="0.5" value="${q&&q.type==='solve'&&Number(q.fullScore)>0?q.fullScore:10}"></div>
     <div class="field"><label>评分要点（可选，供自评时展示）</label><textarea id="fRubric" placeholder="可选，例如：写出定义式 3 分；求导正确 4 分；结论正确 3 分">${q?esc(q.rubric||''):''}</textarea></div>
@@ -1754,6 +1862,7 @@ function openQuestionForm(qid){
     const type=$('#fType').value;
     $('#choiceFields').style.display=type==='choice'?'':'none';
     $('#textAnsField').style.display=type==='choice'?'none':'';
+    $('#fillAcceptedField').style.display=type==='fill'?'':'none';
     $('#solveFields').style.display=type==='solve'?'':'none';
   };
   renderKpOptions(q?q.kp:undefined);
@@ -1798,12 +1907,16 @@ function openQuestionForm(qid){
       rubric=$('#fRubric').value.trim();
     }
     const d=STORE.data;
+    const acceptedAnswers = type==='fill'
+      ? qm.normalizeAcceptedAnswers($('#fAccepted') ? $('#fAccepted').value : '')
+      : (isEdit && q && Array.isArray(q.acceptedAnswers) ? qm.normalizeAcceptedAnswers(q.acceptedAnswers) : []);
     const base=isEdit?{...q}:{id:qm.createId(new Set(d.questions.map(x=>String(x.id))),'u')};
     const candidate={
       ...base,
       chapter, type, kp, difficulty, stem,
       options:type==='choice'?options:null,
       answer,
+      acceptedAnswers,
       analysis,
       fullScore,
       rubric,
@@ -1839,7 +1952,7 @@ function exportBank(){
   toast('题库已导出','success');
 }
 function importBank(){
-  modal('导入题目','<p style="margin-bottom:10px;color:var(--muted)">粘贴 JSON 格式的题目数组（与导出格式相同）。导入会校验字段、跳过非法或重复题，不覆盖内置题库；旧题缺少满分、评分要点、来源时会补默认值。</p><textarea id="impText" style="min-height:180px" placeholder=\'[{"chapter":1,"type":"choice","stem":"...","options":["...","..."],"answer":"A","kp":"k1","difficulty":2,"analysis":"...","source":"custom"}]\'></textarea>',
+  modal('导入题目','<p style="margin-bottom:10px;color:var(--muted)">粘贴 JSON 格式的题目数组（与导出格式相同）。导入会校验字段、跳过非法或重复题，不覆盖内置题库；旧题缺少满分、评分要点、来源、可接受写法时会补默认值。</p><textarea id="impText" style="min-height:180px" placeholder=\'[{"chapter":1,"type":"choice","stem":"...","options":["...","..."],"answer":"A","kp":"k1","difficulty":2,"analysis":"...","source":"custom"}]\'></textarea>',
     '<button class="btn btn-outline" data-close>取消</button><button class="btn btn-primary" id="impGo">导入</button>', true);
   $('#impGo').addEventListener('click', async ()=>{
     const qm=window.QuestionModel;

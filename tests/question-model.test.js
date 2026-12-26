@@ -75,6 +75,24 @@ test('字段校验：填空/解答参考答案、详细解析、满分与知识�
   assert.equal(QM.validateQuestion({ ...solveBase, chapter: 1, kp: 'k7' }, opts).ok, false);
 });
 
+test('填空题 acceptedAnswers：默认空数组、规范化去空行去重，旧题自动补 []', () => {
+  const oldFill = { id: 'q1', no: 1, chapter: 1, kp: 'k1', type: 'fill', difficulty: 1, stem: '旧填空', answer: '1/2', analysis: '解析' };
+  const normOld = QM.normalizeQuestion(oldFill, { builtinQuestions: [oldFill] });
+  assert.deepEqual(normOld.acceptedAnswers, []);
+
+  const norm = QM.normalizeQuestion({
+    ...oldFill, acceptedAnswers: [' 0.5 ', '', '  ', '0.5', '\t1/2\t', null, '二分之一']
+  }, { builtinQuestions: [oldFill] });
+  assert.deepEqual(norm.acceptedAnswers, ['0.5', '1/2', '二分之一']);
+  assert.deepEqual(QM.normalizeAcceptedAnswers(' 0.5 \n\n0.5\n 1/2 '), ['0.5', '1/2']);
+  assert.deepEqual(QM.normalizeAcceptedAnswers('not-array-string\nline2'), ['not-array-string', 'line2']);
+  assert.deepEqual(QM.normalizeAcceptedAnswers(undefined), []);
+
+  const opts = { checkKpChapter: true, requireAnalysis: true, kps: KNOWLEDGE_POINTS };
+  assert.equal(QM.validateQuestion({ ...oldFill, acceptedAnswers: ['0.5'] }, opts).ok, true);
+  assert.equal(QM.validateQuestion({ ...oldFill, acceptedAnswers: '0.5' }, opts).ok, false);
+});
+
 test('去重键与稳定唯一 ID 生成', () => {
   const a = { stem: ' 求 极限 ', options: ['甲', '乙'], answer: 'A' };
   const b = { stem: '求极限', options: ['甲', '乙'], answer: 'A' };

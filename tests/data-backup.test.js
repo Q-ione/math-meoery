@@ -226,6 +226,41 @@ test('全量导出/导入保留过程分记录字段，旧备份缺少新字段�
   assert.equal(env.history.snapshot().attempts[0].id, 'aOld');
 });
 
+test('全量导出/导入保留填空题 acceptedAnswers，旧备份缺字段自动补 []', async () => {
+  const env = setupFull();
+  const fill = {
+    id: 'uFill', chapter: 1, kp: 'k1', type: 'fill', difficulty: 1,
+    stem: '自建填空：计算 1/2', answer: '1/2', analysis: '解析',
+    acceptedAnswers: [' 0.5 ', '', '二分之一', '0.5'], source: 'custom'
+  };
+  env.main.questions.push(fill);
+  env.storage.setItem(KEYS.MAIN, JSON.stringify(env.main));
+
+  const payload = await DataBackup.createExport(env.adapters);
+  const exported = payload.data.customQuestions.find(q => q.id === 'uFill');
+  assert.ok(exported);
+  assert.deepEqual(exported.acceptedAnswers, ['0.5', '二分之一']);
+
+  await DataBackup.clearLearningData(env.adapters);
+  await DataBackup.importPayload(env.adapters, payload);
+  const restored = JSON.parse(env.storage.getItem(KEYS.MAIN));
+  const restoredFill = restored.questions.find(q => q.id === 'uFill');
+  assert.ok(restoredFill);
+  assert.deepEqual(restoredFill.acceptedAnswers, ['0.5', '二分之一']);
+
+  // 旧备份缺少 acceptedAnswers：不报错，导入后补空数组
+  const oldPayload = clone(payload);
+  oldPayload.data.customQuestions = [{
+    id: 'uOldFill', chapter: 1, kp: 'k1', type: 'fill', difficulty: 1,
+    stem: '旧自建填空', answer: '1', analysis: '解析', source: 'custom'
+  }];
+  await DataBackup.importPayload(env.adapters, oldPayload);
+  const afterOld = JSON.parse(env.storage.getItem(KEYS.MAIN));
+  const oldFill = afterOld.questions.find(q => q.id === 'uOldFill');
+  assert.ok(oldFill);
+  assert.deepEqual(oldFill.acceptedAnswers, []);
+});
+
 test('导出：带 schemaVersion，覆盖全部学习数据，排除 API Key 与 OCR 配置/Key 及迁移备份', async () => {
   const { storage, adapters } = setupFull();
   const payload = await DataBackup.createExport(adapters);

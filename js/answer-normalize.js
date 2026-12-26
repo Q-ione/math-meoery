@@ -92,12 +92,31 @@
     return s;
   }
 
-  /* ---------- 简单表达式数值等价判断 ---------- */
+  /* ---------- 简单单变量表达式数值等价判断（仅作有限辅助，保守判分） ---------- */
   const FUNCS = {
     sin: Math.sin, cos: Math.cos, tan: Math.tan, cot: x => 1 / Math.tan(x),
     arcsin: Math.asin, arccos: Math.acos, arctan: Math.atan,
     ln: Math.log, lg: Math.log10, log: Math.log10, sqrt: Math.sqrt, abs: Math.abs, exp: Math.exp
   };
+  // 区间、集合、不等式、方程、多变量、单位、定义域限制、向量/矩阵等不参与数值采样
+  const NON_SIMPLE_CHARS = /[=<>!,;\[\]{}|~±°′″∞→←⇒⇔∈∉⊂⊆∪∩≤≥≠≈:%\\]/;
+  // 独立采样点：避开常见奇点，并要求足够多的有效采样点一致
+  const SAMPLES = [0.37, 1.23, 2.11, 0.83, -0.61, 3.17, -1.37, 0.19, 2.71, -2.09, 0.53, 1.77, -0.29, 4.13];
+  const MIN_VALID_SAMPLES = 6;
+
+  function isSimpleSingleVarExpression(expr) {
+    if (typeof expr !== 'string' || !expr || expr.length > 120) return false;
+    if (NON_SIMPLE_CHARS.test(expr)) return false;
+    let toks;
+    try { toks = tokenize(expr); } catch (e) { return false; }
+    if (!toks.length) return false;
+    for (const t of toks) {
+      if (!/^[a-z]+$/.test(t)) continue;
+      if (t === 'x' || t === 'pi' || t === 'e' || Object.prototype.hasOwnProperty.call(FUNCS, t)) continue;
+      return false; // 多变量、未知变量/单位/函数等一律不做数值采样
+    }
+    return true;
+  }
 
   function tokenize(expr) {
     const toks = [];
@@ -184,32 +203,84 @@
   }
 
   function exprEquivalent(a, b) {
-    if (!a || !b || a.length > 160 || b.length > 160) return false;
-    const samples = /x/.test(a) || /x/.test(b) ? [0.37, 1.23, 2.11, 0.83, -0.61] : [0];
+    if (!isSimpleSingleVarExpression(a) || !isSimpleSingleVarExpression(b)) return false;
     let valid = 0;
-    for (const xv of samples) {
-      let va, vb;
-      try { va = evalAt(a, xv); } catch (e) { continue; }
-      try { vb = evalAt(b, xv); } catch (e) { continue; }
-      if (!isFinite(va) || !isFinite(vb)) continue;
+    for (const xv of SAMPLES) {
+      let va, vb, aOk = true, bOk = true;
+      try {
+        va = evalAt(a, xv);
+        if (!Number.isFinite(va)) aOk = false;
+      } catch (e) { aOk = false; }
+      try {
+        vb = evalAt(b, xv);
+        if (!Number.isFinite(vb)) bOk = false;
+      } catch (e) { bOk = false; }
+      if (!aOk && !bOk) continue;
+      if (aOk !== bOk) return false; // 定义域不一致时宁可判错
       const tol = 1e-6 * Math.max(1, Math.abs(va), Math.abs(vb));
       if (Math.abs(va - vb) > tol) return false;
       valid++;
     }
-    return valid >= (samples.length > 1 ? 2 : 1);
+    return valid >= MIN_VALID_SAMPLES;
   }
 
-  /* 判分入口：返回 { correct, formatDiff } */
-  function check(user, expected) {
-    if (user == null || expected == null) return { correct: false, formatDiff: false };
-    const u = String(user).trim(), e = String(expected).trim();
-    if (!u) return { correct: false, formatDiff: false };
-    if (u === e) return { correct: true, formatDiff: false };
-    const nu = normalize(u), ne = normalize(e);
-    if (nu && nu === ne) return { correct: true, formatDiff: true };
-    if (nu && ne && exprEquivalent(nu, ne)) return { correct: true, formatDiff: true };
-    return { correct: false, formatDiff: false };
+  function buildAcceptedCandidates(answer, acceptedAnswers) {
+    const list = [];
+    const seen = new Set();
+    const add = v => {
+      if (v === undefined || v === null) return;
+      const s = String(v).trim();
+      if (!s || seen.has(s)) return;
+      seen.add(s);
+      list.push(s);
+    };
+    add(answer);
+    if (Array.isArray(acceptedAnswers)) acceptedAnswers.forEach(add);
+    return list;
   }
 
-  root.AnswerCheck = { normalize, check, exprEquivalent };
+  /* 多答案判分入口：标准答案 + acceptedAnswers，返回命中项供界面/记录使用 */
+  function checkAccepted(user, expected, acceptedAnswers) {
+    const empty = { correct: false, formatDiff: false, matchedAnswer: null, matchedIndex: -1 };
+    if (user == null) return empty;
+    const uRaw = String(user).trim();
+    if (!uRaw) return empty;
+    const candidates = buildAcceptedCandidates(expected, acceptedAnswers);
+    if (!candidates.length) return empty;
+    // 1) 先做精确匹配（含规范化后的精确匹配），逐个检查标准答案与可接受写法
+    for (let i = 0; i < candidates.length; i++) {
+      if (uRaw === candidates[i]) {
+        return { correct: true, formatDiff: false, matchedAnswer: candidates[i], matchedIndex: i };
+      }
+    }
+    const nu = normalize(uRaw);
+    if (!nu) return empty;
+    for (let i = 0; i < candidates.length; i++) {
+      const nc = normalize(candidates[i]);
+      if (nc && nu === nc) {
+        return { correct: true, formatDiff: true, matchedAnswer: candidates[i], matchedIndex: i };
+      }
+    }
+    // 2) 仅对形式简单的单变量表达式尝试有限数值采样等价判断
+    for (let i = 0; i < candidates.length; i++) {
+      const nc = normalize(candidates[i]);
+      if (nc && exprEquivalent(nu, nc)) {
+        return { correct: true, formatDiff: true, matchedAnswer: candidates[i], matchedIndex: i };
+      }
+    }
+    return empty;
+  }
+
+  /* 兼容旧调用：两参数时保持 { correct, formatDiff } 形状；传入 acceptedAnswers 时返回命中信息 */
+  function check(user, expected, acceptedAnswers) {
+    if (acceptedAnswers !== undefined && acceptedAnswers !== null) {
+      return checkAccepted(user, expected, acceptedAnswers);
+    }
+    const r = checkAccepted(user, expected, []);
+    return { correct: r.correct, formatDiff: r.formatDiff };
+  }
+
+  const api = { normalize, check, checkAccepted, exprEquivalent, isSimpleSingleVarExpression };
+  root.AnswerCheck = api;
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof window !== 'undefined' ? window : globalThis);

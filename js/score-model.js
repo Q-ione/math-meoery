@@ -63,24 +63,51 @@
     return Number.isFinite(n) && n === m;
   }
 
+  // 填空判分详情：标准答案 + acceptedAnswers，返回命中项；选择/解答题不受 acceptedAnswers 影响
+  function checkFillDetail(q, ans, opts) {
+    const o = opts || {};
+    const accepted = Array.isArray(q && q.acceptedAnswers) ? q.acceptedAnswers : [];
+    if (typeof o.checkFill === 'function') {
+      try {
+        const r = o.checkFill(ans, q.answer, accepted);
+        if (r && typeof r === 'object') return { correct: !!r.correct, matchedAnswer: r.matchedAnswer || null };
+        return { correct: !!r, matchedAnswer: null };
+      } catch (e) { /* 回退 */ }
+    }
+    if (root && root.AnswerCheck) {
+      if (typeof root.AnswerCheck.checkAccepted === 'function') {
+        try {
+          const r = root.AnswerCheck.checkAccepted(ans, q.answer, accepted);
+          return { correct: !!r.correct, matchedAnswer: r.matchedAnswer || null };
+        } catch (e) { /* 回退 */ }
+      }
+      if (typeof root.AnswerCheck.check === 'function') {
+        try {
+          const r = root.AnswerCheck.check(ans, q.answer, accepted);
+          return { correct: !!r.correct, matchedAnswer: r.matchedAnswer || null };
+        } catch (e) { /* 回退 */ }
+      }
+    }
+    const norm = s => String(s === undefined || s === null ? '' : s).replace(/\s+/g, '').toLowerCase();
+    const u = norm(ans);
+    if (!u) return { correct: false, matchedAnswer: null };
+    const candidates = [q && q.answer].concat(accepted);
+    for (const c of candidates) {
+      if (c !== undefined && c !== null && norm(c) === u) return { correct: true, matchedAnswer: String(c) };
+    }
+    return { correct: false, matchedAnswer: null };
+  }
+
   function checkObjective(q, ans, opts) {
     const o = opts || {};
-    if (q && q.type === 'fill') {
-      if (typeof o.checkFill === 'function') {
-        try { return !!o.checkFill(ans, q.answer); } catch (e) { /* 回退 */ }
-      }
-      if (root && root.AnswerCheck && typeof root.AnswerCheck.check === 'function') {
-        try { return !!root.AnswerCheck.check(ans, q.answer).correct; } catch (e) { /* 回退 */ }
-      }
-      const norm = s => String(s === undefined || s === null ? '' : s).replace(/\s+/g, '').toLowerCase();
-      return !!ans && norm(ans) === norm(q.answer);
-    }
+    if (q && q.type === 'fill') return checkFillDetail(q, ans, o).correct;
     return String(ans === undefined || ans === null ? '' : ans).trim() ===
       String(q && q.answer !== undefined && q.answer !== null ? q.answer : '').trim();
   }
 
   /**
    * 计算单题结果：{ correct, earned, maxScore, selfEvaluated, selfScore }
+   * 填空题额外返回 matchedAnswer（命中的标准答案或可接受写法）；
    * 只有 earned === maxScore（且 maxScore>0）才算 correct。
    */
   function buildResult(q, ans, selfEval, opts) {
@@ -88,6 +115,17 @@
     const maxScore = resolveMaxScore(q, { mode: o.mode, preferExamScore: o.preferExamScore });
     const subjective = !!(q && q.type === 'solve' && q.autoJudge !== true);
     if (!subjective) {
+      if (q && q.type === 'fill') {
+        const fr = checkFillDetail(q, ans, o);
+        return {
+          correct: !!fr.correct,
+          earned: fr.correct ? maxScore : 0,
+          maxScore,
+          selfEvaluated: false,
+          selfScore: null,
+          matchedAnswer: fr.matchedAnswer || null
+        };
+      }
       const right = checkObjective(q, ans, o);
       return {
         correct: !!right,
@@ -170,6 +208,12 @@
     };
   }
 
+  function newRecordId(ts) {
+    const t = ts !== undefined ? ts : Date.now();
+    const rand = Math.random().toString(36).slice(2, 10);
+    return 'r_' + t + '_' + rand;
+  }
+
   function createRecord(q, result, mode, ts) {
     const r = isPlain(result) ? result : {};
     const maxScore = positive(r.maxScore) || resolveMaxScore(q, { mode });
@@ -177,15 +221,79 @@
     if (!Number.isFinite(earned)) earned = r.correct === true ? maxScore : 0;
     earned = Math.max(0, Math.min(maxScore, earned));
     const correct = isFullCorrect(earned, maxScore);
-    return {
+    const stamp = ts !== undefined ? ts : Date.now();
+    const rec = {
+      rid: (typeof r.recordId === 'string' && r.recordId) ? r.recordId : newRecordId(stamp),
       qid: q.id,
       correct,
       earned,
       maxScore,
       selfEvaluated: r.selfEvaluated === true,
-      ts: ts !== undefined ? ts : Date.now(),
+      ts: stamp,
       mode: mode || 'practice'
     };
+    if (r.corrected === true) rec.corrected = true;
+    return rec;
+  }
+
+  // 生成“这题判错了”更正补丁：只更正当前作答记录为满分，不改标准答案
+  function buildCorrectionPatch(rec, ts) {
+    const r = isPlain(rec) ? rec : {};
+    const maxScore = positive(r.maxScore) || 1;
+    return {
+      earned: maxScore,
+      maxScore,
+      correct: true,
+      selfEvaluated: true,
+      corrected: true,
+      correctedAt: ts !== undefined ? ts : Date.now()
+    };
+  }
+
+  // 更正当前错误记录后的错题本修复：只扣减本次错误贡献；仍有历史错误时保留并尽量恢复最近一次错误得分
+  function correctWrongMap(latest, q, correctedRec, ctx) {
+    const w = isPlain(latest) ? Object.assign({}, latest) : {};
+    const cur = isPlain(w[q.id]) ? w[q.id] : null;
+    if (!cur) return w;
+    const count = Math.max(0, (Number(cur.count) || 0) - 1);
+    if (count <= 0) {
+      delete w[q.id];
+      return w;
+    }
+    const next = Object.assign({}, cur, { count, lastCorrect: false });
+    const records = ctx && Array.isArray(ctx.records) ? ctx.records : null;
+    if (records) {
+      let latestWrong = null;
+      records.forEach(r => {
+        if (!r || String(r.qid) !== String(q.id)) return;
+        const nr = normalizeRecord(r, q, { preferExamScore: false });
+        if (nr.correct) return;
+        if (!latestWrong || (Number(r.ts) || 0) >= (Number(latestWrong.ts) || 0)) latestWrong = nr;
+      });
+      if (latestWrong) {
+        next.lastTs = latestWrong.ts;
+        next.lastEarned = latestWrong.earned;
+        next.lastMaxScore = latestWrong.maxScore;
+        next.lastSelfEvaluated = latestWrong.selfEvaluated === true;
+      }
+    }
+    w[q.id] = next;
+    return w;
+  }
+
+  // 更正当前错误记录后的掌握度修复：该次由“计入 total 但不计 right”改为“计入 right”，total 不变
+  function correctMasteryMap(latest, q, correctedRec, previousRecord) {
+    const m = isPlain(latest) ? Object.assign({}, latest) : {};
+    const cur = isPlain(m[q.kp]) ? m[q.kp] : { right: 0, total: 0 };
+    const total = Number(cur.total) || 0;
+    const right = Number(cur.right) || 0;
+    if (previousRecord && normalizeRecord(previousRecord, q, { preferExamScore: false }).correct) return m;
+    const nextTotal = total > 0 ? total : right + 1;
+    m[q.kp] = {
+      right: Math.min(nextTotal, right + 1),
+      total: nextTotal
+    };
+    return m;
   }
 
   // 错题本更新：部分得分/0 分保留在错题本并记录上次得分；只有满分才移出
@@ -299,7 +407,11 @@
     normalizeRecord,
     isRecordFullCorrect,
     summarizeResults,
+    newRecordId,
     createRecord,
+    buildCorrectionPatch,
+    correctWrongMap,
+    correctMasteryMap,
     updateWrongMap,
     updateMasteryMap,
     resolveAttemptResult,

@@ -155,7 +155,8 @@
         earned: Number(r.earned) || 0,
         maxScore: Number(r.maxScore) > 0 ? Number(r.maxScore) : (Number(r.q.examScore) > 0 ? Number(r.q.examScore) : (Number(r.q.fullScore) > 0 ? Number(r.q.fullScore) : 10)),
         correct: r.ok === true,
-        selfEvaluated: r.selfEvaluated === true
+        selfEvaluated: r.selfEvaluated === true,
+        matchedAnswer: (r.result && r.result.matchedAnswer) || null
       };
     });
     const partial = rows.filter(r => !r.ok && (Number(r.earned) || 0) > 0).length;
@@ -263,9 +264,17 @@
   // 复用 app.js 抽取的纯判分函数（若缺失则等价兜底）
   function judge(q, ans, selfEval) {
     if (typeof window.judgeExamQuestion === 'function') return window.judgeExamQuestion(q, ans, selfEval);
-    return q.autoJudge
-      ? (ans === q.answer || (q.type === 'fill' && ans && (window.AnswerCheck ? window.AnswerCheck.check(ans, q.answer).correct : normalize(ans) === normalize(q.answer))))
-      : (selfEval === true);
+    if (q.autoJudge) {
+      if (q.type === 'fill' && ans) {
+        if (window.AnswerCheck && typeof window.AnswerCheck.checkAccepted === 'function') {
+          return window.AnswerCheck.checkAccepted(ans, q.answer, q.acceptedAnswers || []).correct;
+        }
+        if (window.AnswerCheck) return window.AnswerCheck.check(ans, q.answer).correct;
+        return normalize(ans) === normalize(q.answer);
+      }
+      return ans === q.answer;
+    }
+    return selfEval === true;
   }
 
   // 读取某次试卷作答中单题的过程分；兼容旧 Attempt（无 results 字段，仅有 selfEval/answers）
