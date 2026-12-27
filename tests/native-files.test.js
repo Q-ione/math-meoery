@@ -249,8 +249,15 @@ test('接入与下线检查：脚本加载、原生文件插件注册、SAF/File
   assert.ok(fs.existsSync(path.join(root, 'android/app/src/test/java/com/qione/mathquiz/NativeFileNamesTest.java')));
 
   const manifest = read('android/app/src/main/AndroidManifest.xml');
-  const perms = [...manifest.matchAll(/<uses-permission[^>]*android:name="([^"]+)"/g)].map(m => m[1]);
-  assert.deepEqual(perms, ['android.permission.INTERNET'], '不申请存储等新权限');
+  const permTags = [...manifest.matchAll(/<uses-permission[^>]*\/>/g)].map(m => m[0]);
+  const perms = permTags
+    .filter(t => !/tools:node="remove"/.test(t))
+    .map(t => /android:name="([^"]+)"/.exec(t)[1]);
+  assert.deepEqual(perms.sort(), [
+    'android.permission.INTERNET',
+    'android.permission.POST_NOTIFICATIONS',
+    'android.permission.RECEIVE_BOOT_COMPLETED'
+  ].sort(), '不申请存储/定位/相机等无关权限');
   assert.match(manifest, /android\.intent\.action\.SEND/);
   assert.match(read('android/app/src/main/res/xml/file_paths.xml'), /cache-path[^>]*path="exports\/"/);
 

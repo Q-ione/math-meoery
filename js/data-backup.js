@@ -62,11 +62,28 @@
     adapters.storage.setItem(KEYS.MAIN, JSON.stringify(data));
   }
 
+  function normalizeReminderTime(raw) {
+    if (raw == null) return null;
+    const m = /^(\d{1,2}):(\d{2})$/.exec(String(raw).trim());
+    if (!m) return null;
+    const h = parseInt(m[1], 10);
+    const min = parseInt(m[2], 10);
+    if (!isFinite(h) || !isFinite(min) || h < 0 || h > 23 || min < 0 || min > 59) return null;
+    return (h < 10 ? '0' + h : String(h)) + ':' + (min < 10 ? '0' + min : String(min));
+  }
+
+  function normalizeReminderFields(settings) {
+    if (!isPlainObject(settings)) return settings;
+    settings.reminderEnabled = settings.reminderEnabled === true;
+    settings.reminderTime = normalizeReminderTime(settings.reminderTime) || '20:00';
+    return settings;
+  }
+
   function sanitizeSettings(settings) {
     const out = isPlainObject(settings) ? safeClone(settings) : {};
     delete out.apiKey;
     delete out.ocr;
-    return out;
+    return normalizeReminderFields(out);
   }
 
   function extractCustomQuestions(questions, builtinQuestions) {
@@ -231,7 +248,7 @@
     const apiKey = typeof cur.apiKey === 'string' ? cur.apiKey : '';
     const settings = Object.assign({}, base, imp, { apiKey });
     delete settings.ocr; // OCR 已下线：旧备份中的 OCR 配置与 Key 一律忽略
-    return settings;
+    return normalizeReminderFields(settings);
   }
 
   function getBuiltinList(adapters, defaults) {
@@ -499,7 +516,12 @@
     if (!a.storage) throw new Error('本地存储不可用');
     return runWithRollback(a, async () => {
       const defaults = getDefaults(a);
-      if (isPlainObject(defaults.settings)) delete defaults.settings.ocr;
+      if (isPlainObject(defaults.settings)) {
+        delete defaults.settings.ocr;
+        // 恢复全部默认必须关闭每日提醒并回到默认时间，同时由页面取消已安排的系统通知
+        defaults.settings.reminderEnabled = false;
+        defaults.settings.reminderTime = '20:00';
+      }
       if (a.history && typeof a.history.clearAll === 'function') await a.history.clearAll();
       await writeMainData(a, defaults);
       if (a.mainStore) a.storage.removeItem(KEYS.MAIN); // 恢复默认后清理旧版数据/回滚备份

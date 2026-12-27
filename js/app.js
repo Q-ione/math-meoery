@@ -10,8 +10,28 @@ const SETTINGS_DEFAULTS = {
   autoNext: false,                            // 答对后自动下一题
   apiBaseUrl: 'https://api.openai.com/v1',    // AI 接口地址（OpenAI 兼容）
   apiKey: '',                                 // AI 接口密钥（仅保存在本地）
-  apiModel: 'gpt-4o-mini'                     // AI 接口模型
+  apiModel: 'gpt-4o-mini',                    // AI 接口模型
+  reminderEnabled: false,                     // 每日刷题提醒开关（默认关闭）
+  reminderTime: '20:00'                       // 每日提醒时间（手机本地时间 HH:MM）
 };
+function normalizeReminderSettingsObject(settings){
+  if(!settings || typeof settings!=='object') return settings;
+  const norm = window.Reminders && typeof window.Reminders.normalizeSettings==='function'
+    ? window.Reminders.normalizeSettings(settings)
+    : {
+        reminderEnabled: settings.reminderEnabled === true,
+        reminderTime: /^\d{2}:\d{2}$/.test(String(settings.reminderTime||'')) ? String(settings.reminderTime) : '20:00'
+      };
+  settings.reminderEnabled = norm.reminderEnabled;
+  settings.reminderTime = norm.reminderTime;
+  return settings;
+}
+let backController = null;
+let appStateController = null;
+let reminderAdapter = null;
+let reminderActionListener = null;
+let foregroundCheckPromise = null;
+let flushQueue = Promise.resolve();
 const STORE = {
   key: 'zsbk_math_v1',
   data: null,
@@ -61,6 +81,7 @@ const STORE = {
     for (const k in d) if (this.data[k] === undefined) this.data[k] = d[k];
     this.data.settings = Object.assign({}, SETTINGS_DEFAULTS, this.data.settings || {});
     delete this.data.settings.ocr;
+    normalizeReminderSettingsObject(this.data.settings);
     // 题干措辞补丁：仅同步个别重名题的题干，不动题号与个人做题记录
     const savedStemVer = parseInt(localStorage.getItem(this.stemPatchKey) || '0', 10);
     if (savedStemVer < 1) {
@@ -82,6 +103,7 @@ const STORE = {
     this.data = await this._storage.loadMainData();
     this.data.settings = Object.assign({}, SETTINGS_DEFAULTS, this.data.settings || {});
     delete this.data.settings.ocr;
+    normalizeReminderSettingsObject(this.data.settings);
     return this.data;
   },
   async saveSettings(){
@@ -403,6 +425,7 @@ function navigate(view, opts){
   $('#sidebar').classList.remove('open');
   renderView(view);
   window.scrollTo(0,0);
+  if(backController) backController.resetDoubleBack();
   return true;
 }
 
@@ -611,7 +634,7 @@ function renderQuiz(){
     </div>
   </div>`;
 
-  $('#quitQuiz').addEventListener('click', ()=>navigate(currentView==='quiz'?'dashboard':currentView));
+  $('#quitQuiz').addEventListener('click', ()=>exitQuizWithConfirm());
   if($('#prevQ')) $('#prevQ').addEventListener('click', ()=>{ if(quiz.idx>0){ quiz.idx--; renderQuiz(); } });
   if($('#openScratch')) $('#openScratch').addEventListener('click', ()=>{ if(window.Scratchpad) window.Scratchpad.toggle(true); });
   if(!isSolve && !isFill){
@@ -1140,6 +1163,23 @@ function hasExamWork(ex){
   if(Object.keys(ex.selfEval||{}).length) return true;
   if(Object.keys(ex.revealed||{}).some(k=>ex.revealed[k])) return true;
   return false;
+}
+function hasQuizWork(q){
+  if(!q || q.finished) return false;
+  const ans=q.answers||{};
+  if(Object.keys(ans).some(k=>{ const v=ans[k]; return v!==undefined && v!==null && String(v).trim()!==''; })) return true;
+  if(Object.keys(q.results||{}).length) return true;
+  if(Object.keys(q.pendingResult||{}).length) return true;
+  if(Object.keys(q.revealed||{}).some(k=>q.revealed[k])) return true;
+  if(Object.keys(q.selfEval||{}).length) return true;
+  return false;
+}
+// 退出练习：有作答时确认，未作答时直接回到学习总览；返回键与退出按钮共用
+function exitQuizWithConfirm(){
+  if(currentView==='quiz' && quiz && !quiz.finished && hasQuizWork(quiz)){
+    if(!confirm('当前练习尚未完成，确定退出吗？已作答内容将不会保留。')) return false;
+  }
+  return navigate('dashboard');
 }
 function showAutoSaveTip(){
   const t=Date.now();
@@ -2351,10 +2391,158 @@ window.openPaperForAnswer = function(paper, answers, selfEval){
 /* ============================================================
  * 视图 11：设置
  * ============================================================ */
+function getReminderAdapter(){
+  if(!reminderAdapter && window.Reminders && typeof window.Reminders.createAdapter==='function'){
+    try{ reminderAdapter = window.Reminders.createAdapter({ Capacitor: window.Capacitor }); }catch(e){ reminderAdapter = null; }
+  }
+  return reminderAdapter;
+}
+function reminderStatusMessage(status, enabled, time){
+  const R = window.Reminders;
+  if(!status || !status.supported) return R ? R.MSG_UNSUPPORTED : '当前设备或浏览器不支持本地学习提醒，请在 Android APP 中使用。';
+  if(status.permission === 'denied') return R ? R.MSG_PERMISSION_DENIED : '系统通知权限未开启，提醒未开启。请到系统设置中允许通知后重试。';
+  if(status.permission === 'prompt' || status.permission === 'prompt-with-rationale') return R ? R.MSG_PERMISSION_PROMPT : '尚未授予通知权限，请在设置页打开开关并点击保存后允许通知。';
+  if(enabled) return '已开启：每天 ' + time + ' 通过系统本地通知提醒（仅保存在本机，不接入远程推送）。';
+  return '当前已关闭。开启并保存后才会请求系统通知权限；默认不会自动安排通知。';
+}
+async function refreshReminderCard(overrideMessage, overrideIsError, opts){
+  const checkbox = document.getElementById('setReminderEnabled');
+  if(!checkbox) return;
+  const st = STORE.data.settings;
+  const adapter = getReminderAdapter();
+  let status = { supported:false, permission:'unsupported', scheduled:false, enabled:false };
+  if(adapter){
+    if(opts && opts.trustedEnabled){
+      status = { supported:true, permission:'granted', scheduled:true, enabled:true };
+    }else{
+      try{ status = await adapter.getStatus(st); }
+      catch(e){ status = { supported:true, permission:'denied', scheduled:null, enabled:false }; }
+      if(st.reminderEnabled && (!status.supported || status.permission !== 'granted')){
+        // 系统通知被禁止/设备不支持时，页面必须保持真实“未开启”状态，并取消旧提醒
+        st.reminderEnabled = false;
+        try{ await STORE.saveSettings(); updateSaveStatus(); }catch(e){ handleSaveError(e,'保存提醒设置失败'); }
+        try{ await adapter.sync({ reminderEnabled:false, reminderTime:st.reminderTime }, { requestPermission:false }); }catch(e){}
+        try{ status = await adapter.getStatus(st); }catch(e){}
+      }else if(st.reminderEnabled && status.supported && status.permission === 'granted' && status.scheduled === false){
+        // 系统提醒未排程（如系统清理后）：不弹权限窗口地重新同步一次
+        try{
+          const res = await adapter.sync(st, { requestPermission:false });
+          if(!(res && res.ok && res.enabled)){
+            st.reminderEnabled = false;
+            try{ await STORE.saveSettings(); updateSaveStatus(); }catch(e){ handleSaveError(e,'保存提醒设置失败'); }
+          }
+          status = await adapter.getStatus(st);
+        }catch(e){}
+      }
+    }
+  }
+  if(!document.getElementById('setReminderEnabled')) return;
+  const enabled = !!(st.reminderEnabled && status && status.supported && status.permission === 'granted' && status.enabled !== false);
+  checkbox.checked = enabled;
+  checkbox.setAttribute('aria-checked', String(enabled));
+  const toggleText = document.getElementById('setReminderToggleText');
+  if(toggleText) toggleText.textContent = enabled ? '已开启' : '已关闭';
+  const timeInput = document.getElementById('setReminderTime');
+  if(timeInput) timeInput.value = st.reminderTime || '20:00';
+  const statusEl = document.getElementById('setReminderStatus');
+  if(statusEl){
+    let msg = reminderStatusMessage(status, enabled, st.reminderTime);
+    if(overrideMessage) msg = overrideMessage;
+    statusEl.textContent = msg;
+    const isError = !!(overrideIsError || (status && status.permission === 'denied') || (status && !status.supported));
+    statusEl.className = 'reminder-status' + (isError ? ' error' : (enabled ? ' ok' : ''));
+  }
+}
+async function saveReminderSettings(){
+  const checkbox = document.getElementById('setReminderEnabled');
+  const timeInput = document.getElementById('setReminderTime');
+  const btn = document.getElementById('setReminderSave');
+  const statusEl = document.getElementById('setReminderStatus');
+  const R = window.Reminders;
+  if(!R){ toast('当前设备不支持本地学习提醒','error'); return; }
+  const time = R.normalizeTime(timeInput ? timeInput.value : '');
+  if(!time){ toast('请选择有效的提醒时间（HH:MM）','error'); return; }
+  const want = !!(checkbox && checkbox.checked);
+  const adapter = getReminderAdapter();
+  if(!adapter){ toast(R.MSG_UNSUPPORTED,'error'); return; }
+  const prev = { reminderEnabled: STORE.data.settings.reminderEnabled === true, reminderTime: STORE.data.settings.reminderTime };
+  if(btn) btn.disabled = true;
+  if(statusEl){ statusEl.textContent = '正在保存提醒设置…'; statusEl.className = 'reminder-status'; }
+  let res = null;
+  try{
+    res = await adapter.sync({ reminderEnabled: want, reminderTime: time }, { requestPermission: want });
+  }catch(err){
+    res = { ok:false, supported:true, enabled:false, scheduled:false, reason:'error', message:'保存提醒失败：'+((err && err.message)||'未知错误') };
+  }
+  let overrideMessage = '';
+  let isError = false;
+  let trustedEnabled = false;
+  try{
+    if(!want){
+      if(res && res.ok){
+        STORE.data.settings.reminderEnabled = false;
+        STORE.data.settings.reminderTime = time;
+        try{ await STORE.saveSettings(); updateSaveStatus(); }catch(err){ handleSaveError(err,'保存提醒设置失败'); }
+        toast('每日提醒已关闭','success');
+      }else{
+        STORE.data.settings.reminderEnabled = prev.reminderEnabled;
+        STORE.data.settings.reminderTime = prev.reminderTime;
+        overrideMessage = (res && res.message) || '关闭提醒失败，请重试';
+        isError = true;
+        toast(overrideMessage,'error');
+      }
+    }else if(res && res.ok && res.enabled && res.scheduled){
+      STORE.data.settings.reminderEnabled = true;
+      STORE.data.settings.reminderTime = time;
+      try{ await STORE.saveSettings(); updateSaveStatus(); }catch(err){ handleSaveError(err,'保存提醒设置失败'); }
+      trustedEnabled = true;
+      toast('每日刷题提醒已开启，将在每天 '+time+' 提醒','success');
+    }else{
+      STORE.data.settings.reminderEnabled = false;
+      STORE.data.settings.reminderTime = time;
+      try{ await STORE.saveSettings(); updateSaveStatus(); }catch(err){ handleSaveError(err,'保存提醒设置失败'); }
+      overrideMessage = (res && res.message) || '开启提醒失败，请重试';
+      isError = true;
+      toast(overrideMessage,'error');
+    }
+  }finally{
+    if(btn) btn.disabled = false;
+  }
+  await refreshReminderCard(overrideMessage, isError, trustedEnabled ? { trustedEnabled:true } : null);
+}
+async function reconcileReminderFromSettings(opts){
+  const o = opts || {};
+  normalizeReminderSettingsObject(STORE.data.settings);
+  const adapter = getReminderAdapter();
+  if(!adapter) return { ok:true, supported:false, enabled:false, message: window.Reminders ? window.Reminders.MSG_UNSUPPORTED : '' };
+  let res = null;
+  try{ res = await adapter.sync(STORE.data.settings, { requestPermission:false }); }
+  catch(err){ res = { ok:false, supported:true, enabled:false, message:(err && err.message) || '提醒同步失败' }; }
+  if(STORE.data.settings.reminderEnabled && !(res && res.ok && res.enabled)){
+    STORE.data.settings.reminderEnabled = false;
+    try{ await STORE.saveSettings(); updateSaveStatus(); }catch(e){ handleSaveError(e,'保存提醒设置失败'); }
+  }
+  if(o.refreshUI && currentView === 'settings'){
+    try{ await refreshReminderCard(); }catch(e){}
+  }
+  return res;
+}
+function handleReminderNotificationAction(){
+  try{
+    // 不打断正在进行的练习或考试；也不打断当前打开的弹窗（避免未保存输入被覆盖）
+    if(currentView === 'quiz' && quiz && !quiz.finished) return;
+    if(currentView === 'exam' && exam && !exam.submitted && document.body.classList.contains('exam-answering')) return;
+    const modalRoot = document.getElementById('modalRoot');
+    if(modalRoot && modalRoot.innerHTML.trim()) return;
+    if(currentView !== 'dashboard') navigate('dashboard');
+  }catch(e){ /* 通知点击导航失败不影响应用 */ }
+}
 function renderSettings(){
   const st = STORE.data.settings;
+  normalizeReminderSettingsObject(st);
+  const reminderTime = st.reminderTime || '20:00';
   const s = calcStats();
-  $('#viewWrap').innerHTML = `<div class="page-head"><h2>设置</h2><p>外观主题、刷题偏好、AI 接口配置与本地学习数据管理</p></div>
+  $('#viewWrap').innerHTML = `<div class="page-head"><h2>设置</h2><p>外观主题、刷题偏好、每日提醒、AI 接口配置与本地学习数据管理</p></div>
 
   <div class="card" style="max-width:820px">
     <h3 class="section-title"><span class="bar"></span>外观</h3>
@@ -2377,6 +2565,29 @@ function renderSettings(){
         </div>
       </div>
     </div>
+  </div>
+
+  <div class="card" style="max-width:820px" id="reminderCard">
+    <h3 class="section-title"><span class="bar"></span>每日刷题提醒</h3>
+    <p class="set-hint">每天在手机本地时间通过系统本地通知提醒你刷题，仅保存在本机，不接入远程推送。默认关闭；只有主动打开开关并点击保存时才会请求系统通知权限，首次启动不会自动弹权限窗口，也不会默认安排通知。</p>
+    <div class="field">
+      <label for="setReminderEnabled">开启每日刷题提醒</label>
+      <div class="switch-row">
+        <label class="switch" title="开启或关闭每日刷题提醒">
+          <input type="checkbox" id="setReminderEnabled" role="switch" aria-checked="${st.reminderEnabled?'true':'false'}" ${st.reminderEnabled?'checked':''}>
+          <span class="switch-track" aria-hidden="true"></span>
+        </label>
+        <span id="setReminderToggleText">${st.reminderEnabled?'已开启':'已关闭'}</span>
+      </div>
+    </div>
+    <div class="field" style="max-width:280px">
+      <label for="setReminderTime">提醒时间（手机本地时间）</label>
+      <input type="time" id="setReminderTime" value="${esc(reminderTime)}" step="60">
+    </div>
+    <div class="btn-row">
+      <button class="btn btn-primary" id="setReminderSave">保存提醒设置</button>
+    </div>
+    <p class="reminder-status" id="setReminderStatus">正在检查系统通知状态…</p>
   </div>
 
   <div class="card" style="max-width:820px">
@@ -2445,6 +2656,20 @@ function renderSettings(){
       toast('已'+(STORE.data.settings.autoNext?'开启':'关闭')+'自动下一题','success');
     }catch(err){ handleSaveError(err,'设置保存失败'); }
   }));
+
+  // 每日刷题提醒
+  const reminderToggle = $('#setReminderEnabled');
+  if(reminderToggle){
+    reminderToggle.addEventListener('change', ()=>{
+      const on = reminderToggle.checked;
+      reminderToggle.setAttribute('aria-checked', String(on));
+      const txt = $('#setReminderToggleText');
+      if(txt) txt.textContent = on ? '已开启（点击保存后生效）' : '已关闭（点击保存后生效）';
+    });
+  }
+  const reminderSaveBtn = $('#setReminderSave');
+  if(reminderSaveBtn) reminderSaveBtn.addEventListener('click', ()=>saveReminderSettings());
+  refreshReminderCard();
 
   // AI 接口配置
   $('#setApiSave').addEventListener('click', async ()=>{
@@ -2566,9 +2791,20 @@ function renderSettings(){
         STORE.data = res.mainData;
         STORE.data.settings = Object.assign({}, SETTINGS_DEFAULTS, STORE.data.settings || {});
         delete STORE.data.settings.ocr;
+        normalizeReminderSettingsObject(STORE.data.settings);
+        const importedReminderEnabled = STORE.data.settings.reminderEnabled === true;
+        const reminderRes = await reconcileReminderFromSettings();
         exam = null;
         closeModal(); applyTheme(); updateBadges(); renderSettings();
-        toast('学习数据已导入'+(res.skippedCustom?'（跳过 '+res.skippedCustom+' 道无效或重复的自建题）':''),'success');
+        let msg = '学习数据已导入'+(res.skippedCustom?'（跳过 '+res.skippedCustom+' 道无效或重复的自建题）':'');
+        if(importedReminderEnabled){
+          if(reminderRes && reminderRes.ok && reminderRes.enabled){
+            msg += '；每日提醒已按备份设置重新同步';
+          }else{
+            msg += '；提醒未开启：'+((reminderRes && reminderRes.message) || '请到系统设置开启通知权限后重新保存');
+          }
+        }
+        toast(msg,'success');
       }catch(err){
         toast('导入失败：'+((err && err.message) || '格式错误'),'error');
         if(btn) btn.disabled = false;
@@ -2584,6 +2820,7 @@ function renderSettings(){
       try{
         const res = await window.DataBackup.clearLearningData(backupAdapters());
         STORE.data = res.mainData;
+        normalizeReminderSettingsObject(STORE.data.settings);
         exam = null;
         closeModal(); updateBadges(); renderSettings(); toast('做题记录已清空','success');
       }catch(err){
@@ -2593,7 +2830,7 @@ function renderSettings(){
     });
   });
   $('#setResetAll').addEventListener('click',()=>{
-    modal('恢复全部默认','<p>将清空所有本地学习数据（含试卷历史、未交卷草稿、草稿纸与迁移备份），把题库恢复为初始题库（自建题也会清除），外观、刷题偏好与 AI 接口配置（含 Key）也会重置为默认值。此操作不可撤销。</p>',
+    modal('恢复全部默认','<p>将清空所有本地学习数据（含试卷历史、未交卷草稿、草稿纸与迁移备份），把题库恢复为初始题库（自建题也会清除），外观、刷题偏好、每日提醒（会关闭并取消已安排通知）与 AI 接口配置（含 Key）也会重置为默认值。此操作不可撤销。</p>',
       '<button class="btn btn-outline" data-close>取消</button><button class="btn btn-danger" id="confirmResetAll">确认恢复</button>');
     $('#confirmResetAll').addEventListener('click', async ()=>{
       const btn = $('#confirmResetAll');
@@ -2601,8 +2838,15 @@ function renderSettings(){
       try{
         const res = await window.DataBackup.resetAllDefaults(backupAdapters());
         STORE.data = res.mainData;
+        normalizeReminderSettingsObject(STORE.data.settings);
+        const reminderRes = await reconcileReminderFromSettings();
         exam = null;
-        applyTheme(); closeModal(); updateBadges(); renderSettings(); toast('已恢复全部默认','success');
+        applyTheme(); closeModal(); updateBadges(); renderSettings();
+        if(reminderRes && reminderRes.ok === false){
+          toast('已恢复全部默认，但取消旧提醒失败：'+((reminderRes.message) || '请稍后重试'),'error');
+        }else{
+          toast('已恢复全部默认','success');
+        }
       }catch(err){
         toast('恢复失败：'+((err && err.message) || '未知错误'),'error');
         if(btn) btn.disabled = false;
@@ -2610,6 +2854,158 @@ function renderSettings(){
     });
   });
   updateSaveStatus();
+}
+
+function isModalOpen(){
+  const r = document.getElementById('modalRoot');
+  return !!(r && r.innerHTML.trim());
+}
+function hasOpenOverlays(){
+  const sidebar = document.getElementById('sidebar');
+  if(sidebar && sidebar.classList.contains('open')) return true;
+  if(document.querySelector('.mi-panel:not([hidden])')) return true;
+  return false;
+}
+function closeOpenOverlays(){
+  let closed = false;
+  const sidebar = document.getElementById('sidebar');
+  if(sidebar && sidebar.classList.contains('open')){
+    sidebar.classList.remove('open');
+    closed = true;
+  }
+  if(window.MathInput && typeof window.MathInput.closeAll === 'function'){
+    if(window.MathInput.closeAll()) closed = true;
+  }
+  document.querySelectorAll('.mi-panel').forEach(p=>{ if(!p.hidden){ p.hidden = true; closed = true; } });
+  return closed;
+}
+// 统一触发：考试草稿、草稿纸最新笔迹、存储层待保存队列；失败保留待保存数据并刷新提示
+function flushAllOnLeave(reason){
+  const run = ()=>{
+    const LC = window.NativeLifecycle;
+    const deps = {
+      flushDraft: ()=>flushDraftSave({silent:true}),
+      flushScratchpad: ()=> (window.Scratchpad && typeof window.Scratchpad.flush === 'function') ? window.Scratchpad.flush() : Promise.resolve(true),
+      flushStorage: ()=>STORE.flushPending(),
+      getPendingCount: ()=>STORE.getPendingCount(),
+      onFailure: ()=>{ try{ updateSaveStatus(); }catch(e){} }
+    };
+    let p;
+    if(LC && typeof LC.runBackgroundFlush === 'function'){
+      p = LC.runBackgroundFlush(deps);
+    }else{
+      const draft = (()=>{ try{ return deps.flushDraft(); }catch(e){ return {ok:false,error:e}; } })();
+      const sp = Promise.resolve().then(deps.flushScratchpad).catch(()=>false);
+      const st = Promise.resolve().then(deps.flushStorage).catch(err=>({ok:false,remaining:STORE.getPendingCount(),error:err}));
+      p = Promise.all([sp,st]).then(([s,stored])=>({ok:s!==false && !!(stored && stored.ok), draft, scratchpad:s, storage:stored}));
+    }
+    return Promise.resolve(p).then(res=>{
+      try{ updateSaveStatus(); }catch(e){}
+      return res;
+    }).catch(err=>({ok:false,error:err,reason}));
+  };
+  flushQueue = flushQueue.then(run, run);
+  return flushQueue;
+}
+// 回到前台：未完成的保存先按存储层待保存队列重试；检测外部修订号变化时恢复最新数据，不覆盖待保存队列
+async function handleAppForeground(){
+  if(foregroundCheckPromise) return foregroundCheckPromise;
+  foregroundCheckPromise = (async()=>{
+    try{
+      if(STORE.hasPending()){
+        const res = await flushAllOnLeave('resume');
+        if(!res || !res.ok || STORE.hasPending()){
+          updateSaveStatus();
+          const n = STORE.getPendingCount();
+          if(n > 0) toast('仍有 '+n+' 项数据未保存，已保留待保存队列，请点击“重试保存”','error');
+          return;
+        }
+      }
+      if(!STORE._storage || typeof STORE._storage.loadMainData !== 'function') return;
+      const before = STORE._storage.revision;
+      await STORE._storage.loadMainData();
+      const after = STORE._storage.revision;
+      if(after !== before){
+        await STORE.reload();
+        applyTheme(); updateBadges(); updateSaveStatus();
+        if(currentView === 'settings') renderSettings();
+        else if(currentView !== 'quiz' && currentView !== 'exam') renderView(currentView);
+        toast('检测到其他来源已更新学习数据，已恢复最新数据','success');
+      }
+    }catch(err){
+      try{ updateSaveStatus(); }catch(e){}
+      toast('恢复前台同步检查失败：'+((err && err.message) || '未知错误'),'error');
+    }
+  })();
+  foregroundCheckPromise = foregroundCheckPromise.then(
+    ()=>{ foregroundCheckPromise = null; },
+    ()=>{ foregroundCheckPromise = null; }
+  );
+  return foregroundCheckPromise;
+}
+// 初始化本地提醒、Android 返回键和前后台监听（浏览器无原生插件时静默跳过）
+async function initNativeIntegrations(){
+  // 1) 每日提醒：启动时只做无弹窗的状态同步与点击监听
+  try{
+    ensureReminderSettings();
+    const adapter = getReminderAdapter();
+    if(adapter){
+      if(!reminderActionListener && typeof adapter.onAction === 'function'){
+        reminderActionListener = adapter.onAction(handleReminderNotificationAction);
+      }
+      const res = await adapter.sync(STORE.data.settings, { requestPermission:false });
+      if(STORE.data.settings.reminderEnabled && !(res && res.ok && res.enabled)){
+        STORE.data.settings.reminderEnabled = false;
+        try{ await STORE.saveSettings(); updateSaveStatus(); }catch(e){ handleSaveError(e,'保存提醒设置失败'); }
+        toast('每日提醒未开启：'+((res && res.message) || '请检查系统通知权限'),'error');
+      }else if(res && res.ok === false && res.reason === 'cancel-failed'){
+        toast(res.message || '取消旧提醒失败，请重试','error');
+      }
+    }
+  }catch(e){ /* 提醒初始化失败不影响应用启动 */ }
+
+  // 2) Android 返回键与前后台生命周期
+  try{
+    const LC = window.NativeLifecycle;
+    const AppPlugin = LC && typeof LC.resolveAppPlugin === 'function'
+      ? LC.resolveAppPlugin(window.Capacitor)
+      : null;
+    if(AppPlugin){
+      if(!backController){
+        backController = LC.createBackController({
+          app: AppPlugin,
+          getCurrentView: ()=>currentView,
+          isScratchpadOpen: ()=>!!(window.Scratchpad && typeof window.Scratchpad.getState==='function' && window.Scratchpad.getState().open),
+          closeScratchpad: ()=>{ if(window.Scratchpad) window.Scratchpad.toggle(false); },
+          hasModal: isModalOpen,
+          closeModal: closeModal,
+          hasOverlays: hasOpenOverlays,
+          closeOverlays: closeOpenOverlays,
+          exitQuizOrExam: (view)=>{
+            if(view === 'quiz') exitQuizWithConfirm();
+            else if(document.body.classList.contains('exam-answering')) navigate('dashboard');
+            else navigate('dashboard', {skipDraftGuard:true}); // 仅试卷组卷页返回总览时不再弹出未交卷确认
+          },
+          isHome: ()=>currentView === 'dashboard',
+          goHome: ()=>{ navigate('dashboard'); },
+          showToast: (msg)=>toast(msg),
+          exitApp: ()=>AppPlugin.exitApp()
+        });
+        backController.attach();
+      }
+      if(!appStateController){
+        appStateController = LC.createAppStateController({
+          app: AppPlugin,
+          onBackground: ()=>{ flushAllOnLeave('background').catch(()=>{}); },
+          onForeground: ()=>{ handleAppForeground(); }
+        });
+        appStateController.attach();
+      }
+    }
+  }catch(e){ /* 返回键/生命周期初始化失败不影响应用使用 */ }
+}
+function ensureReminderSettings(){
+  if(STORE && STORE.data && STORE.data.settings) normalizeReminderSettingsObject(STORE.data.settings);
 }
 
 /* ============================================================
@@ -2647,15 +3043,14 @@ function initUI(){
       else if($('#nextQ')) $('#nextQ').click();
     }
   });
-  // 页面切后台 / 锁屏 / 关闭或刷新：保存草稿并立即尝试冲刷待保存数据（不依赖定时器）
-  const flushOnLeave = () => {
-    flushDraftSave({silent:true});
-    STORE.flushPending().catch(()=>{});
+  // 页面切后台 / 锁屏 / 关闭或刷新：保存考试草稿、草稿纸最新笔迹并冲刷存储待保存队列（不依赖定时器）
+  const flushOnLeave = (reason) => {
+    flushAllOnLeave(reason || 'leave').catch(()=>{});
   };
-  document.addEventListener('visibilitychange',()=>{ if(document.visibilityState==='hidden') flushOnLeave(); });
-  window.addEventListener('pagehide', flushOnLeave);
+  document.addEventListener('visibilitychange',()=>{ if(document.visibilityState==='hidden') flushOnLeave('visibility'); });
+  window.addEventListener('pagehide', ()=>flushOnLeave('pagehide'));
   window.addEventListener('beforeunload', e=>{
-    flushOnLeave();
+    flushOnLeave('beforeunload');
     if(currentView==='exam' && exam && !exam.submitted && hasExamWork(exam)){
       e.preventDefault();
       e.returnValue='当前作答尚未提交，确定离开吗？';
@@ -2706,6 +3101,7 @@ async function boot(){
     await STORE.load();
     applyTheme();
     initUI();
+    initNativeIntegrations();
   }catch(err){
     showLoadError(err);
   }

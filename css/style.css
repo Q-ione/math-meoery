@@ -579,3 +579,17 @@ html,body{max-width:100%;overflow-x:hidden}
   .mobile-subnav{padding-top:6px}
   .sp-fab{bottom:calc(58px + env(safe-area-inset-bottom))}
 }
+
+/* 每日刷题提醒开关 */
+.switch-row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.switch{position:relative;display:inline-flex;align-items:center;width:56px;height:44px;cursor:pointer;flex:0 0 auto}
+.switch input{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;cursor:pointer;z-index:1}
+.switch-track{width:52px;height:30px;border-radius:999px;background:#cbd5e1;position:relative;transition:background .2s;pointer-events:none}
+.switch-track::after{content:'';position:absolute;top:3px;left:3px;width:24px;height:24px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.25);transition:transform .2s}
+.switch input:checked + .switch-track{background:var(--primary,#2563eb)}
+.switch input:checked + .switch-track::after{transform:translateX(22px)}
+.switch input:focus-visible + .switch-track{outline:2px solid var(--primary,#2563eb);outline-offset:2px}
+.switch input:disabled + .switch-track{opacity:.55}
+.reminder-status{font-size:13px;line-height:1.7;color:var(--muted,#64748b);margin:10px 0 0;overflow-wrap:anywhere}
+.reminder-status.error{color:var(--danger,#dc2626)}
+.reminder-status.ok{color:#15803d}

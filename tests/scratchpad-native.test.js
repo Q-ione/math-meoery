@@ -327,6 +327,14 @@ test('前端接入与 Android 注册：脚本顺序、同步接口、原生插�
   assert.ok(fs.existsSync(path.join(root, 'android/app/src/test/java/com/qione/mathquiz/ScratchpadPanelTest.java')));
 
   const manifest = read('android/app/src/main/AndroidManifest.xml');
-  const perms = [...manifest.matchAll(/<uses-permission[^>]*android:name="([^"]+)"/g)].map(m => m[1]);
-  assert.deepEqual(perms, ['android.permission.INTERNET'], '不新增相机/存储/网络等无关权限');
+  const permTags = [...manifest.matchAll(/<uses-permission[^>]*\/>/g)].map(m => m[0]);
+  const perms = permTags
+    .filter(t => !/tools:node="remove"/.test(t))
+    .map(t => /android:name="([^"]+)"/.exec(t)[1]);
+  assert.deepEqual(perms.sort(), [
+    'android.permission.INTERNET',
+    'android.permission.POST_NOTIFICATIONS',
+    'android.permission.RECEIVE_BOOT_COMPLETED'
+  ].sort(), '仅保留网络、通知与重启恢复所需权限');
+  assert.ok(permTags.some(t => /SCHEDULE_EXACT_ALARM/.test(t) && /tools:node="remove"/.test(t)), '明确移除精确闹钟权限');
 });

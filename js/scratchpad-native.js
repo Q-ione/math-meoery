@@ -284,6 +284,15 @@
       });
     }
 
+    function getState() {
+      if (!det.available || failed) return Promise.resolve(null);
+      return callPlugin('getState', {}).then(function (res) {
+        return (res && typeof res === 'object') ? res : null;
+      }).catch(function () {
+        return null;
+      });
+    }
+
     return {
       get isNativeAndroid() { return det.isNativeAndroid; },
       get available() { return det.available && !failed; },
@@ -293,6 +302,7 @@
       open: open,
       close: close,
       syncState: syncState,
+      getState: getState,
       normalizeState: normalizeState
     };
   }

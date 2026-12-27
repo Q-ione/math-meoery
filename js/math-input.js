@@ -213,11 +213,19 @@
     return handle;
   }
 
+  function closeAll() {
+    let closed = false;
+    instances.forEach(h => {
+      if (h.open) { setOpen(h, false); closed = true; }
+    });
+    return closed;
+  }
+
   function detachAll() {
     instances.forEach(h => { if (h.wrap && h.wrap.parentNode) h.wrap.parentNode.replaceChild(h.input, h.wrap); });
     instances.clear();
     active = null;
   }
 
-  root.MathInput = { attach, detachAll, KEYS: KEYS.map(k => k.id) };
+  root.MathInput = { attach, detachAll, closeAll, KEYS: KEYS.map(k => k.id) };
 })(typeof window !== 'undefined' ? window : globalThis);

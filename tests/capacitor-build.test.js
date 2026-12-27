@@ -50,7 +50,7 @@ test('build-web 只拷贝完整网页资源到 www，不含 tests/.screenshots/n
   const res = spawnSync(process.execPath, [path.join(root, 'scripts', 'build-web.mjs')], { cwd: root, encoding: 'utf8' });
   assert.equal(res.status, 0, res.stderr || res.stdout);
   const www = path.join(root, 'www');
-  for (const rel of ['index.html', 'css/style.css', 'css/history.css', 'css/math-input.css', 'css/scratchpad.css', 'js/app.js', 'js/storage-layer.js', 'js/score-model.js', 'js/question-model.js', 'js/answer-normalize.js', 'js/math-input.js', 'js/math-render.js', 'js/native-files.js', 'js/scratchpad-native.js', 'js/scratchpad.js', 'js/history.js', 'js/data-questions.js', 'js/data-knowledge.js', 'js/bank-migrate.js', 'js/data-backup.js', 'js/exam-draft.js', 'js/exam-export.js']) {
+  for (const rel of ['index.html', 'css/style.css', 'css/history.css', 'css/math-input.css', 'css/scratchpad.css', 'js/app.js', 'js/storage-layer.js', 'js/score-model.js', 'js/question-model.js', 'js/answer-normalize.js', 'js/math-input.js', 'js/math-render.js', 'js/native-files.js', 'js/reminders.js', 'js/native-lifecycle.js', 'js/scratchpad-native.js', 'js/scratchpad.js', 'js/history.js', 'js/data-questions.js', 'js/data-knowledge.js', 'js/bank-migrate.js', 'js/data-backup.js', 'js/exam-draft.js', 'js/exam-export.js']) {
     assert.ok(fs.existsSync(path.join(www, rel)), 'www 缺少 ' + rel);
   }
   for (const rel of ['tests', '.screenshots', 'node_modules', '.git', 'android', 'package.json', 'package-lock.json', 'capacitor.config.json', 'www']) {
@@ -67,7 +67,7 @@ test('build-web 只拷贝完整网页资源到 www，不含 tests/.screenshots/n
     if (/^(#|data:|javascript:)/i.test(ref)) continue;
     assert.ok(fs.existsSync(path.join(www, ref.split('?')[0])), '页面引用的资源不存在：' + ref);
   }
-  // 输出文件数应为 index.html + css 4 + js 17 = 22
+  // 输出文件数应为 index.html + css 4 + js 19 = 24
   const files = [];
   (function walk(dir, prefix = '') {
     for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -75,7 +75,7 @@ test('build-web 只拷贝完整网页资源到 www，不含 tests/.screenshots/n
       if (ent.isDirectory()) walk(path.join(dir, ent.name), rel); else files.push(rel);
     }
   })(www);
-  assert.equal(files.length, 22);
+  assert.equal(files.length, 24);
   assert.ok(files.every(f => f === 'index.html' || f.startsWith('css/') || f.startsWith('js/')));
 });
 
@@ -90,7 +90,10 @@ test('Android 工程信息：应用名、applicationId、版本与本地配置�
   assert.match(strings, /<string name="package_name">com\.qione\.mathquiz<\/string>/);
   const manifest = read('android/app/src/main/AndroidManifest.xml');
   assert.ok(!/capacitor\.server|server\.url|android:host|android:scheme/i.test(manifest), 'Manifest 不应写入远程地址');
-  assert.ok(!manifest.replace(/xmlns:android="http:\/\/schemas\.android\.com\/apk\/res\/android"/g, '').includes('http'), 'Manifest 不应包含远程 URL');
+  assert.ok(!manifest
+    .replace(/xmlns:android="http:\/\/schemas\.android\.com\/apk\/res\/android"/g, '')
+    .replace(/xmlns:tools="http:\/\/schemas\.android\.com\/tools"/g, '')
+    .includes('http'), 'Manifest 不应包含远程 URL');
   const mainActivity = read('android/app/src/main/java/com/qione/mathquiz/MainActivity.java');
   assert.match(mainActivity, /package com\.qione\.mathquiz;/);
   assert.match(mainActivity, /extends BridgeActivity/);

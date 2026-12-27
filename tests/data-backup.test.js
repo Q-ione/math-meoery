@@ -17,7 +17,8 @@ const BUILTIN = [
 const CUSTOM = { id: 'u1', chapter: 1, kp: 'k1', type: 'fill', difficulty: 2, stem: '自建题1', answer: 'x', analysis: '自建解析' };
 const DEFAULT_SETTINGS = {
   theme: 'light', practiceCount: 10, autoNext: false,
-  apiBaseUrl: 'https://api.openai.com/v1', apiKey: '', apiModel: 'gpt-4o-mini'
+  apiBaseUrl: 'https://api.openai.com/v1', apiKey: '', apiModel: 'gpt-4o-mini',
+  reminderEnabled: false, reminderTime: '20:00'
 };
 
 function defaultsWith(questions) {
@@ -545,4 +546,43 @@ test('兼容旧导出格式：恢复主数据，保留当前 Key，历史/草稿
   assert.deepEqual(res2.mainData.questions, expectedLegacy2);
   assert.ok(res2.mainData.questions.some(q => q.id === 'u1' && q.source === 'custom'));
   assert.deepEqual(res2.mainData.records, []);
+});
+
+test('每日提醒设置进入全量备份：清空记录保留、恢复默认关闭、导入归一化且不泄露 API Key', async () => {
+  const env = setupFull();
+  env.main.settings.reminderEnabled = true;
+  env.main.settings.reminderTime = '21:30';
+  env.storage.setItem(KEYS.MAIN, JSON.stringify(env.main));
+
+  const payload = await DataBackup.createExport(env.adapters);
+  assert.equal(payload.data.settings.reminderEnabled, true);
+  assert.equal(payload.data.settings.reminderTime, '21:30');
+  assert.equal(payload.data.settings.apiKey, undefined, '备份仍排除 API Key');
+
+  const cleared = await DataBackup.clearLearningData(env.adapters);
+  assert.equal(cleared.mainData.settings.reminderEnabled, true, '清空做题记录保留提醒设置');
+  assert.equal(cleared.mainData.settings.reminderTime, '21:30');
+
+  const reset = await DataBackup.resetAllDefaults(env.adapters);
+  assert.equal(reset.mainData.settings.reminderEnabled, false, '恢复默认关闭提醒');
+  assert.equal(reset.mainData.settings.reminderTime, '20:00');
+
+  // 恢复默认会清空 API Key；导入前重新写入当前 Key，验证导入不会用备份覆盖当前 Key
+  const beforeImport = JSON.parse(env.storage.getItem(KEYS.MAIN));
+  beforeImport.settings.apiKey = 'secret-api-key';
+  env.storage.setItem(KEYS.MAIN, JSON.stringify(beforeImport));
+
+  await DataBackup.importPayload(env.adapters, payload);
+  const restored = JSON.parse(env.storage.getItem(KEYS.MAIN));
+  assert.equal(restored.settings.reminderEnabled, true);
+  assert.equal(restored.settings.reminderTime, '21:30');
+  assert.equal(restored.settings.apiKey, 'secret-api-key', '导入不覆盖当前 API Key');
+
+  const bad = clone(payload);
+  bad.data.settings.reminderEnabled = 'yes';
+  bad.data.settings.reminderTime = '25:99';
+  await DataBackup.importPayload(env.adapters, bad);
+  const normalized = JSON.parse(env.storage.getItem(KEYS.MAIN));
+  assert.equal(normalized.settings.reminderEnabled, false);
+  assert.equal(normalized.settings.reminderTime, '20:00');
 });

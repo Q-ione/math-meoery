@@ -19,6 +19,8 @@ const required = [
   'js/math-input.js',
   'js/math-render.js',
   'js/native-files.js',
+  'js/reminders.js',
+  'js/native-lifecycle.js',
   'js/scratchpad-native.js',
   'js/scratchpad.js',
   'js/history.js',

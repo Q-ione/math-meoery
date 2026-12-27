@@ -793,8 +793,28 @@
     return true;
   }
 
+  // 切后台/锁屏时强制落盘：网页版立即保存；原生模式先取回原生最新笔迹再同步保存
+  function flush() {
+    if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
+    if (isNativeMode()) {
+      try {
+        const res = nativeAdapter.getState();
+        if (res && typeof res.then === 'function') {
+          return res.then(payload => {
+            if (payload && typeof payload === 'object') applyNativeState(payload);
+            else saveNow();
+            return true;
+          }).catch(() => { saveNow(); return false; });
+        }
+      } catch (e) { /* 回退到网页保存 */ }
+    }
+    saveNow();
+    return Promise.resolve(true);
+  }
+
   // 暴露最小接口，便于需要时主动清理
   window.Scratchpad = { destroy, toggle, clearDraft, exportPNG, getSnapshot, restoreSnapshot, getState, restoreState };
+  window.Scratchpad.flush = flush;
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', init, { once: true });
   } else {
