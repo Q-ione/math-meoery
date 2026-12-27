@@ -12,6 +12,8 @@ const required = [
   'css/math-input.css',
   'css/scratchpad.css',
   'js/app.js',
+  'js/ai-content.js',
+  'js/a11y.js',
   'js/storage-layer.js',
   'js/score-model.js',
   'js/question-model.js',

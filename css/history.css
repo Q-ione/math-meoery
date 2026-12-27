@@ -1,5 +1,5 @@
 /* ============================================================
- * 试卷历史 / 错题复习 新增样式（复用主站 CSS 变量，不覆盖现有规则）
+ * 试卷历史 / 试卷错题复习 新增样式（复用主站 CSS 变量，不覆盖现有规则）
  * ============================================================ */
 .hi-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-bottom:16px}
 .hi-toolbar select,.hi-toolbar input{height:34px;padding:0 10px;border:1px solid var(--border);border-radius:8px;background:var(--card);color:var(--text);font-size:13px;font-family:inherit}
@@ -28,6 +28,14 @@
 .hi-q-ans b.ok{color:var(--success)} .hi-q-ans b.bad{color:var(--danger)}
 .hi-q-analysis{font-size:12px;color:var(--muted);margin-top:6px;background:var(--bg);border-radius:8px;padding:8px 10px}
 .hi-badge-num{display:inline-block;min-width:20px;text-align:center;background:#fef2f2;color:var(--danger);border-radius:20px;font-size:11px;font-weight:700;padding:1px 6px}
+/* 深色模式状态标签对比度 */
+html[data-theme="dark"] .hi-tag.todo{background:#422006;color:#fcd34d}
+html[data-theme="dark"] .hi-tag.done{background:#064e3b;color:#6ee7b7}
+html[data-theme="dark"] .hi-tag.kp{background:#312e81;color:#c7d2fe}
+html[data-theme="dark"] .hi-tag.danger{background:#450a0a;color:#fca5a5}
+html[data-theme="dark"] .hi-badge-num{background:#450a0a;color:#fca5a5}
+html[data-theme="dark"] .hi-q-ans b.ok{color:#6ee7b7}
+html[data-theme="dark"] .hi-q-ans b.bad{color:#fca5a5}
 .hi-storage-tip{font-size:12px;color:var(--muted);margin-bottom:12px}
 @media (max-width:768px){
   .hi-row{padding:12px}

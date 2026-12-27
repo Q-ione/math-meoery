@@ -1,5 +1,5 @@
 /* ============================================================
- * 试卷历史 / 作答记录 / 错题复习 独立模块（零依赖）
+ * 试卷历史 / 作答记录 / 试卷错题复习 独立模块（零依赖）
  * - 存储优先 IndexedDB，失败时降级 localStorage（带容量提示）
  * - 所有记录带 version 字段；Paper 保存完整题目快照，避免题库变动导致失联
  * - 挂载顺序：必须在 app.js 之后加载（复用其工具函数与判分逻辑）
@@ -324,10 +324,89 @@
   }
 
   /* ---------- 视图：试卷历史 ---------- */
+  let hiViewState = null;
+  let hiComposing = false;
   function draftProgressOf(d) {
     const total = (d.questions || []).length;
     const filled = Object.keys(d.answers || {}).filter(k => { const v = d.answers[k]; return v !== undefined && v !== null && String(v).trim() !== ''; }).length;
     return { filled, total };
+  }
+  // 仅重绘搜索结果区域，保留搜索框、光标、焦点与输入法组合状态
+  function renderHistoryList() {
+    if (!hiViewState) return;
+    const { papers, attempts, byPaper, draftByPaper } = hiViewState;
+    let list = papers.filter(p =>
+      !hiFilter.kw || p.title.includes(hiFilter.kw) || p.questions.some(q => q.stem.includes(hiFilter.kw))
+    );
+    if (hiFilter.status === 'doing') list = list.filter(p => draftByPaper.has(p.id));
+    else if (hiFilter.status === 'done') list = list.filter(p => !draftByPaper.has(p.id) && (byPaper.get(p.id) || []).length > 0);
+    else if (hiFilter.status === 'todo') list = list.filter(p => !draftByPaper.has(p.id) && !(byPaper.get(p.id) || []).length);
+    list.sort((a, b) => hiFilter.sort === 'old' ? a.createdAt - b.createdAt : b.createdAt - a.createdAt);
+
+    const countEl = $('#hiCount');
+    if (countEl) countEl.textContent = `共 ${papers.length} 套试卷 · ${attempts.length} 次作答`;
+    const box = $('#hiList');
+    if (!box) return;
+    box.innerHTML = list.length ? list.map(p => {
+      const ats = (byPaper.get(p.id) || []).slice().sort((a, b) => b.submittedAt - a.submittedAt);
+      const done = ats.length > 0;
+      const last = ats[0];
+      const draft = draftByPaper.get(p.id) || null;
+      const dp = draft ? draftProgressOf(draft) : null;
+      const tag = draft ? '<span class="hi-tag doing">进行中</span>' : (done ? '<span class="hi-tag done">已提交</span>' : '<span class="hi-tag todo">未作答</span>');
+      return `<div class="hi-row">
+        <div class="hi-row-main">
+          <div class="hi-row-title">${esc(p.title)} ${tag}</div>
+          <div class="hi-row-sub"><span>生成于 ${fmtTime(p.createdAt)}</span><span>${p.questions.length} 题 · 满分 ${p.full} 分</span><span>作答 ${ats.length} 次</span><span>${p.mode === 'real' ? '真题模式' : p.mode === 'ai' ? 'AI 组卷' : '自由组卷'}</span>${draft ? `<span>草稿已答 <b style="color:var(--primary)">${dp.filled}/${dp.total}</b> 题 · 更新于 ${fmtTime(draft.updatedAt)}</span>` : ''}${last && !draft ? `<span>最近得分 <b style="color:var(--primary)">${last.score}/${last.full}</b></span>` : ''}</div>
+        </div>
+        <div class="hi-row-actions">
+          <button class="btn btn-outline btn-sm" data-hi-detail="${p.id}">查看详情</button>
+          <button class="btn btn-primary btn-sm" data-hi-continue="${p.id}">${draft ? '继续作答' : (done ? '继续作答' : '开始作答')}</button>
+          <button class="btn btn-outline btn-sm" data-hi-redo="${p.id}">重新作答</button>
+          <button class="btn btn-danger btn-sm" data-hi-del="${p.id}">删除</button>
+        </div>
+      </div>`;
+    }).join('') : '<div class="hi-empty"><div class="ico">▧</div>暂无符合条件的试卷，去「随机组卷」生成一套吧</div>';
+
+    box.querySelectorAll('[data-hi-detail]').forEach(b => b.addEventListener('click', () => {
+      const p = papers.find(x => x.id === b.dataset.hiDetail);
+      if (p && p._draftKey) { const d = draftByPaper.get(p.id); if (d && typeof window.resumeExamDraft === 'function') { window.resumeExamDraft(d); return; } }
+      renderPaperDetail(b.dataset.hiDetail);
+    }));
+    box.querySelectorAll('[data-hi-continue]').forEach(b => b.addEventListener('click', () => {
+      const p = papers.find(x => x.id === b.dataset.hiContinue);
+      if (!p) return;
+      const draft = draftByPaper.get(p.id);
+      if (draft && typeof window.resumeExamDraft === 'function') { window.resumeExamDraft(draft); return; } // 进行中草稿：直接恢复上次作答
+      const ats = (byPaper.get(p.id) || []).slice().sort((a, b2) => b2.submittedAt - a.submittedAt);
+      const last = ats[0];
+      openPaperForAnswer(p, last ? last.answers : {}, last ? last.selfEval : {});
+    }));
+    box.querySelectorAll('[data-hi-redo]').forEach(b => b.addEventListener('click', () => {
+      const p = papers.find(x => x.id === b.dataset.hiRedo);
+      if (!p) return;
+      const draft = draftByPaper.get(p.id);
+      if (draft) {
+        if (!confirm('该试卷有未提交的作答草稿，重新作答将放弃旧草稿，确定吗？')) return;
+        if (window.ExamDraft) window.ExamDraft.remove(draft.key);
+      }
+      openPaperForAnswer(p, {}, {});
+    }));
+    box.querySelectorAll('[data-hi-del]').forEach(b => b.addEventListener('click', async () => {
+      const p = papers.find(x => x.id === b.dataset.hiDel);
+      if (!p) return;
+      const cnt = (byPaper.get(p.id) || []).length;
+      if (!confirm(`确定删除「${p.title}」吗？将同时删除其 ${cnt} 条作答记录及对应的错题记录，不可恢复。`)) return;
+      if (window.ExamDraft) {
+        const dd = draftByPaper.get(p.id);
+        if (dd) window.ExamDraft.remove(dd.key);
+        else if (!p._draftKey) window.ExamDraft.remove(p.id);
+      }
+      if (!p._draftKey) await deletePaperCascade(p.id);
+      toast('试卷及关联记录已删除', 'success');
+      updateBadges();
+      renderHistory();
+    }));
   }
   async function renderHistory() {
     const [papers, attempts] = await Promise.all([getAll('papers'), getAll('attempts')]);
@@ -348,88 +427,36 @@
       papers.push({ id: pid, title: d.title || '未命名试卷', createdAt: d.startedAt || Date.now(), questions: d.questions || [], full: d.full || 0, mode: d.mode || 'custom', _draftKey: d.key });
       draftByPaper.set(pid, d);
     });
-    let list = papers.filter(p =>
-      !hiFilter.kw || p.title.includes(hiFilter.kw) || p.questions.some(q => q.stem.includes(hiFilter.kw))
-    );
-    if (hiFilter.status === 'doing') list = list.filter(p => draftByPaper.has(p.id));
-    else if (hiFilter.status === 'done') list = list.filter(p => !draftByPaper.has(p.id) && (byPaper.get(p.id) || []).length > 0);
-    else if (hiFilter.status === 'todo') list = list.filter(p => !draftByPaper.has(p.id) && !(byPaper.get(p.id) || []).length);
-    list.sort((a, b) => hiFilter.sort === 'old' ? a.createdAt - b.createdAt : b.createdAt - a.createdAt);
+    hiViewState = { papers, attempts, byPaper, draftByPaper };
 
     $('#viewWrap').innerHTML = `<div class="page-head"><h2>试卷历史</h2><p>每次随机组卷自动保存题目快照，可多次作答、查看历次成绩与错题</p></div>
     <div class="card">
       <div class="hi-toolbar">
-        <input type="text" id="hiKw" placeholder="搜索试卷标题或题干" value="${esc(hiFilter.kw)}">
-        <select id="hiStatus"><option value="all" ${hiFilter.status==='all'?'selected':''}>全部状态</option><option value="doing" ${hiFilter.status==='doing'?'selected':''}>进行中</option><option value="todo" ${hiFilter.status==='todo'?'selected':''}>未作答</option><option value="done" ${hiFilter.status==='done'?'selected':''}>已提交</option></select>
-        <select id="hiSort"><option value="new" ${hiFilter.sort==='new'?'selected':''}>最新生成</option><option value="old" ${hiFilter.sort==='old'?'selected':''}>最早生成</option></select>
+        <input type="text" id="hiKw" aria-label="搜索试卷标题或题干" placeholder="搜索试卷标题或题干" value="${esc(hiFilter.kw)}">
+        <select id="hiStatus" aria-label="按状态筛选"><option value="all" ${hiFilter.status==='all'?'selected':''}>全部状态</option><option value="doing" ${hiFilter.status==='doing'?'selected':''}>进行中</option><option value="todo" ${hiFilter.status==='todo'?'selected':''}>未作答</option><option value="done" ${hiFilter.status==='done'?'selected':''}>已提交</option></select>
+        <select id="hiSort" aria-label="排序方式"><option value="new" ${hiFilter.sort==='new'?'selected':''}>最新生成</option><option value="old" ${hiFilter.sort==='old'?'selected':''}>最早生成</option></select>
         <span class="spacer"></span>
-        <span style="font-size:12px;color:var(--muted)">共 ${papers.length} 套试卷 · ${attempts.length} 次作答</span>
+        <span id="hiCount" style="font-size:12px;color:var(--muted)"></span>
       </div>
       <div class="hi-storage-tip">存储方式：${useFallback ? 'localStorage（容量有限，建议定期清理）' : 'IndexedDB'} · 题目快照已随试卷保存</div>
-      ${list.length ? list.map(p => {
-        const ats = (byPaper.get(p.id) || []).slice().sort((a, b) => b.submittedAt - a.submittedAt);
-        const done = ats.length > 0;
-        const last = ats[0];
-        const draft = draftByPaper.get(p.id) || null;
-        const dp = draft ? draftProgressOf(draft) : null;
-        const tag = draft ? '<span class="hi-tag doing">进行中</span>' : (done ? '<span class="hi-tag done">已提交</span>' : '<span class="hi-tag todo">未作答</span>');
-        return `<div class="hi-row">
-          <div class="hi-row-main">
-            <div class="hi-row-title">${esc(p.title)} ${tag}</div>
-            <div class="hi-row-sub"><span>生成于 ${fmtTime(p.createdAt)}</span><span>${p.questions.length} 题 · 满分 ${p.full} 分</span><span>作答 ${ats.length} 次</span><span>${p.mode === 'real' ? '真题模式' : p.mode === 'ai' ? 'AI 组卷' : '自由组卷'}</span>${draft ? `<span>草稿已答 <b style="color:var(--primary)">${dp.filled}/${dp.total}</b> 题 · 更新于 ${fmtTime(draft.updatedAt)}</span>` : ''}${last && !draft ? `<span>最近得分 <b style="color:var(--primary)">${last.score}/${last.full}</b></span>` : ''}</div>
-          </div>
-          <div class="hi-row-actions">
-            <button class="btn btn-outline btn-sm" data-hi-detail="${p.id}">查看详情</button>
-            <button class="btn btn-primary btn-sm" data-hi-continue="${p.id}">${draft ? '继续作答' : (done ? '继续作答' : '开始作答')}</button>
-            <button class="btn btn-outline btn-sm" data-hi-redo="${p.id}">重新作答</button>
-            <button class="btn btn-danger btn-sm" data-hi-del="${p.id}">删除</button>
-          </div>
-        </div>`;
-      }).join('') : '<div class="hi-empty"><div class="ico">▧</div>暂无符合条件的试卷，去「随机组卷」生成一套吧</div>'}
+      <div id="hiList"></div>
     </div>`;
 
-    $('#hiKw').addEventListener('input', e => { hiFilter.kw = e.target.value; renderHistory(); });
-    $('#hiStatus').addEventListener('change', e => { hiFilter.status = e.target.value; renderHistory(); });
-    $('#hiSort').addEventListener('change', e => { hiFilter.sort = e.target.value; renderHistory(); });
-    $$('[data-hi-detail]').forEach(b => b.addEventListener('click', () => {
-      const p = papers.find(x => x.id === b.dataset.hiDetail);
-      if (p && p._draftKey) { const d = draftByPaper.get(p.id); if (d && typeof window.resumeExamDraft === 'function') { window.resumeExamDraft(d); return; } }
-      renderPaperDetail(b.dataset.hiDetail);
-    }));
-    $$('[data-hi-continue]').forEach(b => b.addEventListener('click', () => {
-      const p = papers.find(x => x.id === b.dataset.hiContinue);
-      if (!p) return;
-      const draft = draftByPaper.get(p.id);
-      if (draft && typeof window.resumeExamDraft === 'function') { window.resumeExamDraft(draft); return; } // 进行中草稿：直接恢复上次作答
-      const ats = (byPaper.get(p.id) || []).slice().sort((a, b2) => b2.submittedAt - a.submittedAt);
-      const last = ats[0];
-      openPaperForAnswer(p, last ? last.answers : {}, last ? last.selfEval : {});
-    }));
-    $$('[data-hi-redo]').forEach(b => b.addEventListener('click', () => {
-      const p = papers.find(x => x.id === b.dataset.hiRedo);
-      if (!p) return;
-      const draft = draftByPaper.get(p.id);
-      if (draft) {
-        if (!confirm('该试卷有未提交的作答草稿，重新作答将放弃旧草稿，确定吗？')) return;
-        if (window.ExamDraft) window.ExamDraft.remove(draft.key);
-      }
-      openPaperForAnswer(p, {}, {});
-    }));
-    $$('[data-hi-del]').forEach(b => b.addEventListener('click', async () => {
-      const p = papers.find(x => x.id === b.dataset.hiDel);
-      if (!p) return;
-      const cnt = (byPaper.get(p.id) || []).length;
-      if (!confirm(`确定删除「${p.title}」吗？将同时删除其 ${cnt} 条作答记录及对应的错题记录，不可恢复。`)) return;
-      if (window.ExamDraft) {
-        const dd = draftByPaper.get(p.id);
-        if (dd) window.ExamDraft.remove(dd.key);
-        else if (!p._draftKey) window.ExamDraft.remove(p.id);
-      }
-      if (!p._draftKey) await deletePaperCascade(p.id);
-      toast('试卷及关联记录已删除', 'success');
-      updateBadges();
-      renderHistory();
-    }));
+    const kwInput = $('#hiKw');
+    kwInput.addEventListener('compositionstart', () => { hiComposing = true; });
+    kwInput.addEventListener('compositionend', () => {
+      hiComposing = false;
+      hiFilter.kw = kwInput.value;
+      renderHistoryList();
+    });
+    kwInput.addEventListener('input', () => {
+      if (hiComposing || kwInput.isComposing) return; // 中文输入法组合期间不刷新结果，避免打断输入
+      hiFilter.kw = kwInput.value;
+      renderHistoryList();
+    });
+    $('#hiStatus').addEventListener('change', e => { hiFilter.status = e.target.value; renderHistoryList(); });
+    $('#hiSort').addEventListener('change', e => { hiFilter.sort = e.target.value; renderHistoryList(); });
+    renderHistoryList();
   }
 
   /* ---------- 视图：试卷详情与历次作答 ---------- */
@@ -497,7 +524,7 @@
     }));
   }
 
-  /* ---------- 视图：错题复习 ---------- */
+  /* ---------- 视图：试卷错题复习（来自历史试卷错题快照） ---------- */
   async function renderWrongbook() {
     let list = await buildWrongRecords();
     const paperIds = [...new Set(list.map(r => r.paperId))];
@@ -508,16 +535,16 @@
     shown.sort((a, b) => wbFilter.sort === 'time' ? b.lastWrongAt - a.lastWrongAt : (b.wrongCount - a.wrongCount || b.lastWrongAt - a.lastWrongAt));
     const unmastered = list.filter(r => !r.mastered).length;
 
-    $('#viewWrap').innerHTML = `<div class="page-head"><h2>错题复习</h2><p>汇总所有试卷作答中的错题，按试卷/知识点筛选，支持重做与标记掌握</p></div>
+    $('#viewWrap').innerHTML = `<div class="page-head"><h2>试卷错题复习</h2><p>汇总历史试卷作答中的错题快照，按试卷/知识点筛选，支持重做与标记掌握</p></div>
     <div class="card">
       <div class="hi-toolbar">
-        <select id="wbMastered"><option value="unmastered" ${wbFilter.mastered==='unmastered'?'selected':''}>未掌握</option><option value="yes" ${wbFilter.mastered==='yes'?'selected':''}>已掌握</option><option value="all" ${wbFilter.mastered==='all'?'selected':''}>全部</option></select>
-        <select id="wbPaper"><option value="all">全部试卷</option>${paperIds.map(id => {
+        <select id="wbMastered" aria-label="按掌握状态筛选"><option value="unmastered" ${wbFilter.mastered==='unmastered'?'selected':''}>未掌握</option><option value="yes" ${wbFilter.mastered==='yes'?'selected':''}>已掌握</option><option value="all" ${wbFilter.mastered==='all'?'selected':''}>全部</option></select>
+        <select id="wbPaper" aria-label="按试卷筛选"><option value="all">全部试卷</option>${paperIds.map(id => {
           const p = list.find(r => r.paperId === id);
           return `<option value="${id}" ${wbFilter.paper===id?'selected':''}>${esc(p.paperTitle)}</option>`;
         }).join('')}</select>
-        <select id="wbKp"><option value="all">全部知识点</option>${kpIds.map(k => `<option value="${esc(k)}" ${wbFilter.kp===k?'selected':''}>${esc(kpName(k))}</option>`).join('')}</select>
-        <select id="wbSort"><option value="count" ${wbFilter.sort==='count'?'selected':''}>按错误次数</option><option value="time" ${wbFilter.sort==='time'?'selected':''}>按最近错误</option></select>
+        <select id="wbKp" aria-label="按知识点筛选"><option value="all">全部知识点</option>${kpIds.map(k => `<option value="${esc(k)}" ${wbFilter.kp===k?'selected':''}>${esc(kpName(k))}</option>`).join('')}</select>
+        <select id="wbSort" aria-label="排序方式"><option value="count" ${wbFilter.sort==='count'?'selected':''}>按错误次数</option><option value="time" ${wbFilter.sort==='time'?'selected':''}>按最近错误</option></select>
         <span class="spacer"></span>
         <button class="btn btn-primary btn-sm" id="wbRedoAll">重做筛选错题</button>
       </div>
@@ -558,7 +585,7 @@
     }));
   }
 
-  /* ---------- 错题重做视图（0~满分自评，更新掌握状态与错误次数） ---------- */
+  /* ---------- 试卷错题重做视图（0~满分自评，更新掌握状态与错误次数） ---------- */
   function redoMaxScore(q) {
     if (SM) return SM.resolveMaxScore(q, { mode: 'wrongbook', preferExamScore: true });
     return Number(q.examScore) > 0 ? Number(q.examScore) : (Number(q.fullScore) > 0 ? Number(q.fullScore) : 10);
@@ -578,14 +605,14 @@
     const busy = !!redo.busy;
     let body = '';
     if (q.type === 'choice' && q.options) {
-      body = `<div class="q-options">${q.options.map((o, j) => `<div class="q-option ${ans === 'ABCD'[j] ? 'selected' : ''}" data-rq="${q.id}" data-key="${'ABCD'[j]}"><span class="key">${'ABCD'[j]}</span><span>${mhtml(o)}</span></div>`).join('')}</div>`;
+      body = `<div class="q-options" role="radiogroup" aria-label="选项">${q.options.map((o, j) => `<button type="button" class="q-option ${ans === 'ABCD'[j] ? 'selected' : ''}" role="radio" aria-checked="${ans === 'ABCD'[j] ? 'true' : 'false'}" data-rq="${q.id}" data-key="${'ABCD'[j]}"><span class="key">${'ABCD'[j]}</span><span>${mhtml(o)}</span></button>`).join('')}</div>`;
     } else if (q.type === 'fill') {
-      body = `<input type="text" class="fill-input" id="rdFill" placeholder="输入答案" value="${ans ? esc(ans) : ''}" ${retryMode ? 'disabled' : ''}>`;
+      body = `<input type="text" class="fill-input" id="rdFill" aria-label="填空题答案" placeholder="输入答案" value="${ans ? esc(ans) : ''}" ${retryMode ? 'disabled' : ''}>`;
     } else {
       const revealed = !!redo.revealed[q.id];
       const selected = redo.selfEval[q.id];
       const selectedNum = selected !== undefined && selected !== null && SM && SM.isValidSelfScore(selected, maxScore) ? Number(selected) : null;
-      body = `<textarea class="essay-input" id="rdEssay" placeholder="我的解答（可选，可全部写在草稿纸上）" ${retryMode ? 'disabled' : ''}>${ans ? esc(ans) : ''}</textarea>
+      body = `<textarea class="essay-input" id="rdEssay" aria-label="我的解答" placeholder="我的解答（可选，可全部写在草稿纸上）" ${retryMode ? 'disabled' : ''}>${ans ? esc(ans) : ''}</textarea>
         <div class="btn-row" style="margin-bottom:6px"><button type="button" class="btn btn-outline btn-sm" id="rdReveal" ${retryMode ? 'disabled' : ''}>${revealed ? '收起参考答案' : '查看参考答案'}</button><button type="button" class="btn btn-outline btn-sm" id="rdScratch">打开草稿纸</button></div>
         ${revealed ? `<div class="ref-answer">
           <div><b>参考答案：</b>${mhtml(q.answer)}</div>
@@ -600,20 +627,21 @@
           </div>
         </div>` : ''}`;
     }
-    $('#viewWrap').innerHTML = `<div class="page-head"><h2>错题重做</h2><p>第 ${redo.idx + 1} / ${total} 题 · 解答题按 0~满分自评；完全正确才标记已掌握，部分得分/0 分仍累加错误次数</p></div>
+    $('#viewWrap').innerHTML = `<div class="page-head"><h2>试卷错题重做</h2><p>第 ${redo.idx + 1} / ${total} 题 · 解答题按 0~满分自评；完全正确才标记已掌握，部分得分/0 分仍累加错误次数</p></div>
     <div class="card">
       <div class="eq-num">第 ${redo.idx + 1} 题 <span class="hi-tag kp">${esc(kpName(q.kp))}</span></div>
-      <div class="eq-stem" style="margin:12px 0">${mhtml(q.stem)}</div>
+      <div class="eq-stem" id="rdStem" tabindex="-1" style="margin:12px 0">${mhtml(q.stem)}</div>
       ${body}
       ${retryMode ? `<div style="color:var(--danger);font-size:13px;margin-top:10px">${pending ? '作答记录保存失败，已保留当前选择和待保存状态，请点击重试保存。' : '掌握状态保存失败，请点击重试保存。'}</div>` : ''}
-      <div class="btn-row" style="margin-top:20px"><button class="btn btn-primary" id="rdSubmit" ${busy ? 'disabled' : ''}>${retryMode ? '重试保存' : (redo.idx === total - 1 ? '提交并查看结果' : '提交并下一题 →')}</button><button class="btn btn-outline" id="rdExit">返回错题本</button></div>
+      <div class="btn-row" style="margin-top:20px"><button class="btn btn-primary" id="rdSubmit" ${busy ? 'disabled' : ''}>${retryMode ? '重试保存' : (redo.idx === total - 1 ? '提交并查看结果' : '提交并下一题 →')}</button><button class="btn btn-outline" id="rdExit">返回试卷错题复习</button></div>
     </div>`;
 
     $$('[data-rq]').forEach(o => o.addEventListener('click', () => {
       if (retryMode || busy) return;
       redo.answers[q.id] = o.dataset.key;
-      $$('[data-rq]').forEach(x => x.classList.remove('selected'));
+      $$('[data-rq]').forEach(x => { x.classList.remove('selected'); x.setAttribute('aria-checked', 'false'); });
       o.classList.add('selected');
+      o.setAttribute('aria-checked', 'true');
     }));
     if ($('#rdFill')) {
       $('#rdFill').addEventListener('input', e => { redo.answers[q.id] = e.target.value; });
@@ -730,6 +758,8 @@
     if (redo.idx < redo.items.length - 1) {
       redo.idx++;
       renderRedo();
+      const stem = $('#rdStem');
+      if (stem) stem.focus();
     } else {
       finishRedo();
     }
@@ -738,7 +768,7 @@
     const results = redo.results.map(r => ({ earned: r.result.earned, maxScore: r.result.maxScore, correct: r.result.correct }));
     const sum = SM ? SM.summarizeResults(results)
       : { score: redo.results.filter(r => r.result.correct).length, maxScore: redo.results.length, fullCount: redo.results.filter(r => r.result.correct).length, partialCount: 0, zeroCount: 0, total: redo.results.length };
-    $('#viewWrap').innerHTML = `<div class="page-head"><h2>错题重做结果</h2><p>总得分 ${sum.score}/${sum.maxScore} 分 · 完全正确 ${sum.fullCount} 题 · 部分得分 ${sum.partialCount} 题，掌握状态已更新</p></div>
+    $('#viewWrap').innerHTML = `<div class="page-head"><h2>试卷错题重做结果</h2><p>总得分 ${sum.score}/${sum.maxScore} 分 · 完全正确 ${sum.fullCount} 题 · 部分得分 ${sum.partialCount} 题，掌握状态已更新</p></div>
     <div class="card">
       <div class="result-detail" style="margin-bottom:14px;flex-wrap:wrap;gap:16px 26px">
         <div>总得分 <b style="color:var(--primary)">${sum.score}/${sum.maxScore}</b></div>
@@ -754,12 +784,12 @@
         ${r.q.rubric ? `<div class="hi-q-analysis">评分要点：<span style="white-space:pre-wrap">${mhtml(r.q.rubric)}</span></div>` : ''}
         <div class="hi-q-analysis">解析：${mhtml(r.q.analysis || '暂无解析')}</div></div>`;
       }).join('')}
-      <div class="btn-row" style="margin-top:20px"><button class="btn btn-primary" id="rdBack">返回错题本</button></div>
+      <div class="btn-row" style="margin-top:20px"><button class="btn btn-primary" id="rdBack">返回试卷错题复习</button></div>
     </div>`;
     $('#rdBack').addEventListener('click', () => { redo = null; updateBadges(); renderWrongbook(); });
   }
 
-  /* ---------- 全量备份/恢复/清空：读取或替换全部试卷历史与错题复习状态 ---------- */
+  /* ---------- 全量备份/恢复/清空：读取或替换全部试卷历史与试卷错题复习状态 ---------- */
   async function exportData() {
     if (await ensureDB()) {
       const [papers, attempts, metaRows] = await Promise.all([
