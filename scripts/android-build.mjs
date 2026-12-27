@@ -23,16 +23,17 @@ if (!env.JAVA_HOME) {
 }
 
 const isWin = process.platform === 'win32';
-const task = mode === 'release' ? 'assembleRelease' : (mode === 'test' ? 'testDebugUnitTest' : 'assembleDebug');
+const tasks = mode === 'release' ? ['assembleRelease', 'bundleRelease']
+  : (mode === 'test' ? ['testDebugUnitTest'] : ['assembleDebug']);
 const cmd = isWin ? (process.env.ComSpec || 'cmd.exe') : './gradlew';
-const args = isWin ? ['/d', '/s', '/c', `gradlew.bat ${task}`] : [task];
+const args = isWin ? ['/d', '/s', '/c', `gradlew.bat ${tasks.join(' ')}`] : tasks;
 const res = spawnSync(cmd, args, { cwd: androidDir, env, stdio: 'inherit' });
 if (res.error) {
   console.error('无法启动 Gradle：' + res.error.message);
   process.exit(1);
 }
 if (res.status !== 0) {
-  console.error(`Gradle ${task} 失败，退出码：${res.status}`);
+  console.error(`Gradle ${tasks.join(' ')} 失败，退出码：${res.status}`);
   process.exit(res.status || 1);
 }
 if (mode === 'test') {
@@ -40,15 +41,36 @@ if (mode === 'test') {
   process.exit(0);
 }
 
-const outDir = path.join(androidDir, 'app', 'build', 'outputs', 'apk', mode);
-const apks = fs.existsSync(outDir) ? fs.readdirSync(outDir).filter(f => f.endsWith('.apk')) : [];
-if (!apks.length) {
-  console.error('构建完成但未找到 APK：' + outDir);
+const outDirs = mode === 'release'
+  ? [
+      { dir: path.join(androidDir, 'app', 'build', 'outputs', 'apk', 'release'), ext: '.apk' },
+      { dir: path.join(androidDir, 'app', 'build', 'outputs', 'bundle', 'release'), ext: '.aab' }
+    ]
+  : [{ dir: path.join(androidDir, 'app', 'build', 'outputs', 'apk', mode), ext: '.apk' }];
+let found = 0;
+let unsignedFound = false;
+for (const { dir, ext } of outDirs) {
+  const files = fs.existsSync(dir) ? fs.readdirSync(dir).filter(f => f.endsWith(ext)) : [];
+  for (const f of files) {
+    found++;
+    const full = path.join(dir, f);
+    const size = fs.statSync(full).size;
+    const kind = ext === '.aab' ? 'AAB' : 'APK';
+    const isUnsigned = /unsigned/i.test(f);
+    if (isUnsigned) unsignedFound = true;
+    const unsignedNote = isUnsigned ? '，未签名' : '';
+    console.log(`[android:build] ${mode} ${kind}：${full}（${(size / 1024 / 1024).toFixed(2)} MB${unsignedNote}）`);
+  }
+}
+if (!found) {
+  console.error('构建完成但未找到 release 产物：' + outDirs.map(o => o.dir).join('；'));
   process.exit(1);
 }
-for (const f of apks) {
-  const full = path.join(outDir, f);
-  const size = fs.statSync(full).size;
-  console.log(`[android:build] ${mode} APK：${full}（${(size / 1024 / 1024).toFixed(2)} MB）`);
+if (mode === 'release') {
+  if (unsignedFound) {
+    console.log('[android:build] 未配置签名时输出未签名 APK/AAB，不能作为正式包发布；正式发布前请按 docs/android-signing.md 配置 keystore。');
+    console.log('[android:build] release 当前为未签名包，正式发布前请配置签名 keystore。');
+  } else {
+    console.log('[android:build] release 已使用配置的 keystore 签名；正式发布前请用 apksigner verify / jarsigner -verify 复核签名证书。');
+  }
 }
-if (mode === 'release') console.log('[android:build] release 当前为未签名包，正式发布前请配置签名 keystore。');

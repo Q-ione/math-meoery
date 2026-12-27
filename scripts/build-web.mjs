@@ -14,6 +14,7 @@ const required = [
   'js/app.js',
   'js/ai-content.js',
   'js/a11y.js',
+  'js/privacy-content.js',
   'js/storage-layer.js',
   'js/score-model.js',
   'js/question-model.js',

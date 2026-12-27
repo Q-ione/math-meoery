@@ -27,12 +27,23 @@ npm install
 npm run build:web       # 重新生成 www
 npm run cap:sync        # 先 build:web，再 cap sync android（不会同步旧页面）
 npm run android:debug   # cap:sync 后构建 debug APK
-npm run android:release # cap:sync 后构建未签名 release APK
+npm run android:release # cap:sync 后构建 release APK 与 AAB（可选正式签名）
 ```
 
 - debug APK 输出：`android/app/build/outputs/apk/debug/app-debug.apk`
-- release APK 输出：`android/app/build/outputs/apk/release/app-release-unsigned.apk`（未配置签名，正式发布前需自行配置 keystore）
+- release APK 输出：`android/app/build/outputs/apk/release/app-release.apk`（已配置正式签名）或 `app-release-unsigned.apk`（未配置签名，不能发布）
+- release AAB 输出：`android/app/build/outputs/bundle/release/app-release.aab`
+- 正式签名配置见 `docs/android-signing.md` 与 `keystore.properties.example`；未配置签名时不会回退 debug 签名。
 - Android 图标与启动页由 `scripts/generate-android-assets.ps1` 使用项目靛蓝配色和 `∫` 品牌符号生成，资源全部打包在 APK 内，不依赖远程地址。
+
+### 发布与隐私材料
+
+- 隐私政策：`docs/privacy-policy.md`（应用内“设置 → 关于 → 隐私说明与数据安全”可离线查看）
+- 数据安全与权限清单：`docs/data-safety.md`
+- 上架资料与截图：`docs/store-listing.md`、`docs/screenshots/`
+- Release 说明与验证记录：`docs/release-notes.md`
+- Android 签名说明：`docs/android-signing.md`、`keystore.properties.example`
+- Android Manifest 已设置 `android:allowBackup="false"`，关闭系统自动云备份，避免学习数据与 API Key 进入云备份。
 
 ### 本地来源与学习数据
 

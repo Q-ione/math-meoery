@@ -2605,7 +2605,10 @@ function renderSettings(){
 
   <div class="card" style="max-width:820px">
     <h3 class="section-title"><span class="bar"></span>关于</h3>
-    <p class="set-hint" style="margin-bottom:0">专升本高数刷题宝 · 浙江专升本高等数学刷题工具。所有学习数据均保存在本地浏览器中，无需登录即可离线使用。</p>
+    <p class="set-hint">专升本高数刷题宝 · 浙江专升本高等数学刷题工具（版本 1.0.0 / 1）。学习数据默认保存在本机，无需登录即可离线使用；仅在主动调用第三方 AI 接口或系统分享时，相关数据才会离开设备。</p>
+    <div class="btn-row" style="margin-top:12px">
+      <button type="button" class="btn btn-outline" id="setPrivacy" aria-haspopup="dialog">隐私说明与数据安全</button>
+    </div>
   </div>`;
 
   // 高级设置折叠状态保持
@@ -2690,6 +2693,15 @@ function renderSettings(){
     }catch(err){
       toast('连接失败：'+err.message,'error');
     }finally{ btn.disabled = false; btn.textContent = old; }
+  });
+  // 离线隐私说明与数据安全清单（不依赖外链）
+  $('#setPrivacy').addEventListener('click',()=>{
+    const pc = window.PrivacyContent;
+    modal(pc ? pc.TITLE : '隐私说明与数据安全',
+      `<div class="privacy-doc">${pc ? pc.HTML : '<p>隐私说明内容未加载，请重新打开应用。</p>'}</div>`,
+      '<button class="btn btn-primary" id="privacyClose">我知道了</button>', true);
+    const closeBtn = $('#privacyClose');
+    if(closeBtn) closeBtn.addEventListener('click', closeModal);
   });
   $('#setApiClear').addEventListener('click',()=>{
     if(!STORE.data.settings.apiKey){ toast('当前未配置密钥'); return; }

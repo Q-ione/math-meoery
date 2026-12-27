@@ -9,8 +9,9 @@
         </intent>
     </queries>
 
+    <!-- 学习数据与 API Key 仅保存在本机 WebView 存储中：第一版关闭系统自动云备份，避免与“仅保存在本机”的隐私说明不一致 -->
     <application
-        android:allowBackup="true"
+        android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher_round"

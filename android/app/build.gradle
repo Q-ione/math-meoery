@@ -7,6 +7,57 @@ def junitVersion = rootProject.ext.junitVersion
 def androidxJunitVersion = rootProject.ext.androidxJunitVersion
 def androidxEspressoCoreVersion = rootProject.ext.androidxEspressoCoreVersion
 
+// 可选正式签名配置：优先读取仓库根目录 keystore.properties，其次 android/keystore.properties；
+// 也支持环境变量 ANDROID_KEYSTORE_PATH / ANDROID_STORE_PASSWORD / ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD。
+// 未提供任何签名配置时构建未签名 release；配置不完整时直接失败，绝不回退到 debug 签名。
+def signingPropsFile = null
+def rootSigningProps = rootProject.file('../keystore.properties')
+def androidSigningProps = rootProject.file('keystore.properties')
+if (rootSigningProps.exists()) {
+    signingPropsFile = rootSigningProps
+} else if (androidSigningProps.exists()) {
+    signingPropsFile = androidSigningProps
+}
+def signingProps = new Properties()
+if (signingPropsFile != null) {
+    signingPropsFile.withInputStream { signingProps.load(it) }
+}
+def signingValue = { String propName, String envName ->
+    def envVal = System.getenv(envName)
+    if (envVal != null && envVal.trim()) return envVal.trim()
+    def propVal = signingProps.getProperty(propName)
+    return (propVal != null && propVal.trim()) ? propVal.trim() : null
+}
+def releaseStorePath = signingValue('storeFile', 'ANDROID_KEYSTORE_PATH')
+def releaseStorePassword = signingValue('storePassword', 'ANDROID_STORE_PASSWORD')
+def releaseKeyAlias = signingValue('keyAlias', 'ANDROID_KEY_ALIAS')
+def releaseKeyPassword = signingValue('keyPassword', 'ANDROID_KEY_PASSWORD')
+def signingInputsPresent = [releaseStorePath, releaseStorePassword, releaseKeyAlias, releaseKeyPassword].any { it != null }
+def releaseStoreFile = null
+if (releaseStorePath != null) {
+    def rawStoreFile = new File(releaseStorePath)
+    if (rawStoreFile.isAbsolute()) {
+        releaseStoreFile = rawStoreFile
+    } else {
+        // properties 中的相对路径相对于 properties 文件所在目录；环境变量相对路径相对于仓库根目录
+        def baseDir = (System.getenv('ANDROID_KEYSTORE_PATH') != null && System.getenv('ANDROID_KEYSTORE_PATH').trim() == releaseStorePath)
+            ? rootProject.projectDir.parentFile
+            : (signingPropsFile != null ? signingPropsFile.parentFile : rootProject.projectDir.parentFile)
+        releaseStoreFile = new File(baseDir, releaseStorePath)
+    }
+}
+def hasReleaseSigning = releaseStoreFile != null && releaseStoreFile.isFile() &&
+    releaseStorePassword != null && releaseKeyAlias != null && releaseKeyPassword != null
+if (signingInputsPresent && !hasReleaseSigning) {
+    def missing = []
+    if (releaseStorePath == null) missing << 'storeFile（或 ANDROID_KEYSTORE_PATH）'
+    else if (releaseStoreFile == null || !releaseStoreFile.isFile()) missing << 'keystore 文件不存在：' + releaseStoreFile
+    if (releaseStorePassword == null) missing << 'storePassword（或 ANDROID_STORE_PASSWORD）'
+    if (releaseKeyAlias == null) missing << 'keyAlias（或 ANDROID_KEY_ALIAS）'
+    if (releaseKeyPassword == null) missing << 'keyPassword（或 ANDROID_KEY_PASSWORD）'
+    throw new GradleException('Release 签名配置不完整：' + missing.join('、') + '。请检查 keystore.properties 或环境变量；如不签名请移除全部签名配置。')
+}
+
 android {
     namespace = "com.qione.mathquiz"
     compileSdk = rootProject.ext.compileSdkVersion
@@ -22,10 +73,23 @@ android {
             ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
         }
     }
+    signingConfigs {
+        if (hasReleaseSigning) {
+            release {
+                storeFile releaseStoreFile
+                storePassword releaseStorePassword
+                keyAlias releaseKeyAlias
+                keyPassword releaseKeyPassword
+            }
+        }
+    }
     buildTypes {
         release {
             minifyEnabled true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            if (hasReleaseSigning) {
+                signingConfig signingConfigs.release
+            }
         }
     }
 }

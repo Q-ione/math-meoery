@@ -10,8 +10,12 @@ Thumbs.db
 
 *.keystore
 *.jks
+*.p12
+keystore.properties
 key.properties
 local.properties
+*.apk
+*.aab
 
 android/.gradle/
 android/build/
